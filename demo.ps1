@@ -1,0 +1,95 @@
+param(
+  [ValidateSet('build','store','business','check')]
+  [string]$Task='build',
+  [string]$Jdk=$env:JDK17_HOME,
+  [switch]$Offline, [switch]$Nacos, [switch]$MySQL
+)
+$ErrorActionPreference='Stop'
+Push-Location $PSScriptRoot
+$oldHome=$env:JAVA_HOME
+$loadedKeys = @()
+try {
+  if (!$Jdk) {
+    $Jdk=if(Test-Path 'D:\soft\Java\jdk-17.0.3.1\bin\javac.exe') {'D:\soft\Java\jdk-17.0.3.1'} else {$env:JAVA_HOME}
+  }
+  if (!$Jdk -or !(Test-Path "$Jdk/bin/javac.exe") -or (& "$Jdk/bin/javac.exe" -version) -notmatch '^javac 17\.') {
+    throw 'Provide a JDK 17 directory via -Jdk or JDK17_HOME'
+  }
+  $env:JAVA_HOME=$Jdk
+  if ($Task -eq 'build') {
+    $options=@('-gs','local-settings.xml',"-Dmaven.repo.local=$HOME/.m2/repository",'-ntp')
+    if ($Offline) {$options+='-o'}
+    & mvn.cmd @options package
+  } elseif ($Task -eq 'check') {
+    Add-Type -AssemblyName System.Net.Http
+    $port=if($env:SERVER_PORT){[int]$env:SERVER_PORT}else{8081}
+    $client=[System.Net.Http.HttpClient]::new()
+    try {
+      foreach($case in @('DEMO001 200 AVAILABLE','DEMO002 200 LOCKED','DEMO999 404 NOT_FOUND','bad 400 INVALID_TICKET','DEMO001 200 LOCKED bob','DEMO003 404 NOT_FOUND alice','DEMO003 200 AVAILABLE bob','DEMO004 404 NOT_FOUND alice','DEMO004 200 AVAILABLE carol','DEMO001 404 NOT_FOUND carol','DEMO001 403 UNKNOWN_USER invalid')) {
+        $ticket,$code,$expected,$user=$case.Split(' ')
+        $client.DefaultRequestHeaders.Clear()
+        if ($user) {$client.DefaultRequestHeaders.Add("X-Demo-User",$user)}
+        $response=$client.GetAsync("http://127.0.0.1:$port/api/tickets/$ticket").Result
+        $body=$response.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+        if ([int]$response.StatusCode -ne [int]$code -or $body.status -ne $expected -or !$body.traceId) {throw "Failed: $case"}
+        if ($code -notin '400','403') {
+          foreach ($service in 'business','store') {
+            if (!(Select-String -Quiet -SimpleMatch $body.traceId "logs/draft-$service.log")) {throw "Missing trace in $service"}
+          }
+        }
+        Write-Output "PASS $case $($body.traceId)"
+      }
+    } finally {$client.Dispose()}
+    return
+  } else {
+    $profileArgs = @()
+    if ($MySQL -and $Task -ne "store") { throw "Use -MySQL only on store" }
+    if ($Nacos -or $MySQL) {
+      $allowed = @()
+      if ($Nacos) { $allowed += "NACOS_SERVER_ADDR","NACOS_USERNAME","NACOS_PASSWORD" }
+      if ($MySQL) { $allowed += "MYSQL_HOST","MYSQL_PORT","MYSQL_USERNAME","MYSQL_PASSWORD" }
+      if (Test-Path -LiteralPath .env -PathType Leaf) {
+        foreach ($line in Get-Content -LiteralPath .env -Encoding UTF8) {
+          if ($line -match '^\s*(#|$)') { continue }
+          if ($line -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+            throw 'Invalid .env entry. Use KEY=value, one per line.'
+          }
+          $key = $Matches[1]
+          $value = $Matches[2].Trim()
+          if ($key -notin $allowed) { continue }
+          if (Test-Path -LiteralPath "Env:$key") { continue }
+          if ($value.Length -ge 2 -and $value[0] -in '"',"'" -and $value[-1] -eq $value[0]) {
+            $value = $value.Substring(1, $value.Length - 2)
+          }
+          if ($value.Length) {
+            [Environment]::SetEnvironmentVariable($key, $value, 'Process')
+            $loadedKeys += $key
+          }
+        }
+      }
+    }
+    $profiles=@()
+    if ($Nacos) {
+      if (!$env:NACOS_USERNAME -or !$env:NACOS_PASSWORD) {
+        throw 'Set NACOS_USERNAME and NACOS_PASSWORD in .env or the environment. See .env.example.'
+      }
+      $profiles += "nacos"
+    }
+    if ($MySQL) {
+      if (!$env:MYSQL_USERNAME -and !$env:MYSQL_PASSWORD -and !$env:MYSQL_HOST -and !$env:MYSQL_PORT -and (Test-Path .mysql-demo/reader)) {
+        $env:MYSQL_USERNAME="draft_reader"
+        $env:MYSQL_PASSWORD=Get-Content .mysql-demo/reader
+        $loadedKeys += "MYSQL_USERNAME","MYSQL_PASSWORD"
+      }
+      if (!$env:MYSQL_USERNAME -or !$env:MYSQL_PASSWORD) {throw "Run mysql-demo.ps1 or configure MYSQL_*"}
+      $profiles += "mysql"
+    }
+    if ($profiles.Count) { $profileArgs += "--spring.profiles.active=" + ($profiles -join ",") }
+    & "$Jdk/bin/java.exe" -jar "draft-$Task/target/draft-$Task-0.2.0.jar" @profileArgs
+  }
+  if ($LASTEXITCODE) {throw "$Task failed ($LASTEXITCODE)"}
+} finally {
+  foreach ($key in $loadedKeys) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
+  $env:JAVA_HOME=$oldHome
+  Pop-Location
+}

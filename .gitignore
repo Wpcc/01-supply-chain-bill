@@ -1,0 +1,14 @@
+target/
+.tools/
+logs/
+*.log
+.idea/
+*.iml
+.env
+.env.*
+!.env.example
+.dump/
+
+.nacos-test/
+work/
+.mysql-demo/

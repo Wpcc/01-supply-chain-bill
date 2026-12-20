@@ -1,0 +1,12 @@
+{
+  "maven.terminal.customEnv": [
+    {
+      "environmentVariable": "JAVA_HOME",
+      "value": "D:\\soft\\Java\\jdk-17.0.3.1"
+    }
+  ],
+  "terminal.integrated.env.windows": {
+    "JAVA_HOME": "D:\\soft\\Java\\jdk-17.0.3.1",
+    "PATH": "D:\\soft\\Java\\jdk-17.0.3.1\\bin;${env:PATH}"
+  }
+}
