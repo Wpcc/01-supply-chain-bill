@@ -10,8 +10,18 @@ public class InventoryService implements Inventory {
     private static final Logger log = LoggerFactory.getLogger(InventoryService.class);
     private final InventoryMapper mapper;
 
-    public InventoryService(InventoryMapper mapper) {
+    private final Reservations reservations;
+
+    public InventoryService(InventoryMapper mapper, Reservations reservations) {
+        this.reservations = reservations;
         this.mapper = mapper;
+    }
+
+    @Override
+    public String reserve(long tenantId, long enterpriseId, String ticket, String ref,
+                          String purpose, boolean release, String traceId) {
+        return reservations.execute(new ReservationMapper.Command(
+                tenantId, enterpriseId, ticket, ref, purpose, release, traceId));
     }
 
     @Override

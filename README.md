@@ -23,7 +23,7 @@
    .\demo.ps1 check
    ```
 
-首次构建从 Maven Central 取依赖，脚本通过 local-settings.xml 替换 Maven 全局设置，使用用户目录 .m2/repository 缓存。缓存齐全后可用 `.\demo.ps1 build -Offline`。只启动子模块生成的 0.2.0 JAR。legacy/ 为旧单体草稿，未纳入构建。
+首次构建从 Maven Central 取依赖，脚本通过 local-settings.xml 替换 Maven 全局设置，使用用户目录 .m2/repository 缓存。缓存齐全后可用 `.\demo.ps1 build -Offline`。只启动子模块生成的 0.3.0 JAR。legacy/ 为旧单体草稿，未纳入构建。
 
 | 请求票号 | HTTP | 预期结果 | 学习目标 |
 |---|---:|---|---|
@@ -103,7 +103,7 @@ QueryPolicy 使用 getConfigAndSignListener 获取初值和订阅更新，回调
 以下命令均在项目目录执行，要求 Windows 的 PATH 中有 MySQL 8 的 mysqld.exe。测试机上 8081 已被占用，本节使用备用端口。若 .env 或进程环境已有 MYSQL_*，这些值会优先选择自有数据库，使用演示库时应保持这四项未设置。打开新终端避免继承其他课程的配置。
 
 1. 窗口 A 执行 `.\demo.ps1 build`，再执行 `.\mysql-demo.ps1`。等 .mysql-demo/mysql.log 出现本次启动的 ready for connections。脚本忽略全局 my.ini，仅监听 127.0.0.1:13306。勿将 .mysql-demo 的数据库、初始化文件、日志和本地明文口令上传。若首次启动异常，请检查日志，避免在已初始化的数据目录上重复执行建表脚本。
-2. 窗口 B 启动库存服务。脚本使用自动生成的只读账号 draft_reader，生产部署需独立管理凭据。
+2. 窗口 B 启动库存服务。脚本默认使用只读账号 draft_reader，第四步准备完成后优先使用 draft_writer，生产部署需独立管理凭据。
    ```powershell
    $env:STORE_PORT='20883'
    .\demo.ps1 store -MySQL
@@ -137,6 +137,52 @@ TicketController 根据演示用户映射身份 → Dubbo Inventory.status 传�
 | carol | 1 | 102 | 404 | 404 | AVAILABLE |
 
 练习：对照 alice 和 bob 找出缺少 tenant_id 的后果，再对照 alice 和 carol 检查 enterprise_id。联合唯一索引只保证同一归属下票号唯一，隔离仍依赖完整查询条件。version 为后续并发更新预留。当前 X-Demo-User 可由调用方任意切换，未知用户返回 403。此处只验证查询范围，正式鉴权需从可信登录上下文派生身份并保护 RPC 入口。
+
+## 第四步 · 同一张票只能由一笔申请占用
+
+0.3.0 新增 Inventory.reserve，需同时构建和重启两端。只对虚构票据做本地实验。这里的 TRUST 和 DISCOUNT 代表两类申请的库存操作，未发起真实信托、银行融资或审批。请求头仍为演示身份，禁止对外开放。
+
+### 4A 用数据库完成一次抢票
+
+- 最快体验：按第一步启动默认 H2 双服务，然后执行 `.\check-locks.ps1 -Port 8081`。H2 在启动时加载 locks.sql。
+- 持久化实验：按第三步启动项目独立 MySQL，待就绪后在项目目录运行一次 `.\prepare-locks.ps1`。它核对数据目录，在 draft_store 增建两张表和本地最小权限写账号，保留原始数据及只读账号。再按第三步启动 B、C，执行 `.\check-locks.ps1 -Port 18083`。不要设置其他 MYSQL_* 覆盖本地账号。
+- 如使用自行配置的开发库，先执行 [locks.sql](draft-store/src/main/resources/locks.sql)，为应用账号分配 prepare-locks.ps1 列出的权限。未升级的只读账号无法锁票。
+- 测试前 alice 的 DEMO001 必须可用。脚本同时发出两个 HTTP 请求，预期一次 LOCKED、一次 OCCUPIED。随后它重放请求、尝试跨租户和跨企业解锁、模拟失败释放、重新锁定和重放旧通知。最终库存恢复 AVAILABLE，新增两条申请记录及四条流水。脚本中途异常时，可根据输出的 Run 后缀在数据库查出实际占用者，再用原编号和用途释放，不要手改状态。
+
+### 4B 手工复现（第三步端口）
+
+```powershell
+$url='http://127.0.0.1:18083/api/tickets/DEMO001'
+$ref=[guid]::NewGuid().ToString('N').ToUpperInvariant()
+$payload=@{requestId=$ref;purpose='TRUST'} | ConvertTo-Json
+Invoke-RestMethod "$url/lock" -Method Post -ContentType application/json -Body $payload
+Invoke-RestMethod $url
+Invoke-RestMethod "$url/release" -Method Post -ContentType application/json -Body $payload
+```
+
+申请编号为同一租户、企业下唯一的 1～64 位大写字母、数字、下划线或短横线。成功占用后绑定票号与用途。同一编号重放返回当前申请状态，释放后再重放不会重新扣票。不同票或用途复用已绑定编号返回 409 KEY_CONFLICT。未持有该票的申请不能释放。409 OCCUPIED 不产生申请记录。503 BUSY 或 STORE_UNAVAILABLE 时保留原编号核对结果，超时不代表失败。release 用于已确认的失败或取消；乱序通知、审批和自动补偿尚未接入。
+
+### 4C 再启用 Redisson
+
+在独立终端运行本地 Redis，或用 REDIS_HOST、REDIS_PORT、REDIS_PASSWORD 指向专用测试实例。默认端口 16379。进程环境优先于 .env。
+
+```powershell
+redis-server.exe --bind 127.0.0.1 --port 16379 --appendonly no
+```
+
+将 B 窗口的启动命令换为 `.\demo.ps1 store -MySQL -Redis`，等待启动并重新运行并发检查。三个开关可以和 -Nacos 组合，使用服务发现时不要设置 INVENTORY_URL。
+
+1. [Reservations](draft-store/src/main/java/demo/store/Reservations.java) 使用租户、企业、票号拼锁键。两种业务共用一个键，最多等待 600ms，取得锁后才开启事务，完成提交或回滚后释放。未开启 Redis 时直接进入事务。
+2. [ReservationMapper](draft-store/src/main/java/demo/store/ReservationMapper.java) 用原状态和 version 做条件更新，成功才修改占用记录并追加流水。数据库事务将三步绑定；失败时全部回滚。库存锁在数据库中持续存在，Redis 锁仅协调短时间的请求。
+3. 按 request_id 查申请和流水，按 trace_id 关联两端日志。inventory_version 每次真实变更递增。预置的 DEMO002 只有锁定状态，没有可供释放的申请，实验请用 DEMO001。
+
+```sql
+SELECT request_id, purpose, state FROM inventory_lock
+ WHERE tenant_id=1 AND enterprise_id=101 AND ticket_no='DEMO001';
+SELECT request_id, event_type, inventory_version, trace_id FROM inventory_flow
+ WHERE tenant_id=1 AND enterprise_id=101 AND ticket_no='DEMO001'
+ ORDER BY inventory_version DESC LIMIT 4;
+```
 
 ## 1. 技术架构和选型
 

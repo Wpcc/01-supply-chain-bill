@@ -2,7 +2,7 @@ param(
   [ValidateSet('build','store','business','check')]
   [string]$Task='build',
   [string]$Jdk=$env:JDK17_HOME,
-  [switch]$Offline, [switch]$Nacos, [switch]$MySQL
+  [switch]$Offline, [switch]$Nacos, [switch]$MySQL, [switch]$Redis
 )
 $ErrorActionPreference='Stop'
 Push-Location $PSScriptRoot
@@ -43,9 +43,10 @@ try {
     return
   } else {
     $profileArgs = @()
-    if ($MySQL -and $Task -ne "store") { throw "Use -MySQL only on store" }
-    if ($Nacos -or $MySQL) {
+    if (($MySQL -or $Redis) -and $Task -ne "store") { throw "Use -MySQL or -Redis only on store" }
+    if ($Nacos -or $MySQL -or $Redis) {
       $allowed = @()
+      if ($Redis) { $allowed += "REDIS_HOST","REDIS_PORT","REDIS_PASSWORD" }
       if ($Nacos) { $allowed += "NACOS_SERVER_ADDR","NACOS_USERNAME","NACOS_PASSWORD" }
       if ($MySQL) { $allowed += "MYSQL_HOST","MYSQL_PORT","MYSQL_USERNAME","MYSQL_PASSWORD" }
       if (Test-Path -LiteralPath .env -PathType Leaf) {
@@ -69,6 +70,7 @@ try {
       }
     }
     $profiles=@()
+    if ($Redis) { $profiles += "redis" }
     if ($Nacos) {
       if (!$env:NACOS_USERNAME -or !$env:NACOS_PASSWORD) {
         throw 'Set NACOS_USERNAME and NACOS_PASSWORD in .env or the environment. See .env.example.'
@@ -77,15 +79,20 @@ try {
     }
     if ($MySQL) {
       if (!$env:MYSQL_USERNAME -and !$env:MYSQL_PASSWORD -and !$env:MYSQL_HOST -and !$env:MYSQL_PORT -and (Test-Path .mysql-demo/reader)) {
+        if (Test-Path .mysql-demo/writer) {
+          $env:MYSQL_USERNAME="draft_writer"
+          $env:MYSQL_PASSWORD=Get-Content .mysql-demo/writer
+        } else {
         $env:MYSQL_USERNAME="draft_reader"
         $env:MYSQL_PASSWORD=Get-Content .mysql-demo/reader
+        }
         $loadedKeys += "MYSQL_USERNAME","MYSQL_PASSWORD"
       }
       if (!$env:MYSQL_USERNAME -or !$env:MYSQL_PASSWORD) {throw "Run mysql-demo.ps1 or configure MYSQL_*"}
       $profiles += "mysql"
     }
     if ($profiles.Count) { $profileArgs += "--spring.profiles.active=" + ($profiles -join ",") }
-    & "$Jdk/bin/java.exe" -jar "draft-$Task/target/draft-$Task-0.2.0.jar" @profileArgs
+    & "$Jdk/bin/java.exe" -jar "draft-$Task/target/draft-$Task-0.3.0.jar" @profileArgs
   }
   if ($LASTEXITCODE) {throw "$Task failed ($LASTEXITCODE)"}
 } finally {
