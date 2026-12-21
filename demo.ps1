@@ -42,11 +42,14 @@ try {
     } finally {$client.Dispose()}
     return
   } else {
+    # Both services use local Nacos. Only store owns MySQL and Redis.
+    $Nacos = $true
+    if ($Task -eq "store") { $MySQL = $true; $Redis = $true }
     $profileArgs = @()
     if (($MySQL -or $Redis) -and $Task -ne "store") { throw "Use -MySQL or -Redis only on store" }
     if ($Nacos -or $MySQL -or $Redis) {
       $allowed = @()
-      if ($Redis) { $allowed += "REDIS_HOST","REDIS_PORT","REDIS_PASSWORD" }
+      if ($Redis) { $allowed += "REDIS_HOST","REDIS_PORT","REDIS_PASSWORD","REDIS_DATABASE" }
       if ($Nacos) { $allowed += "NACOS_SERVER_ADDR","NACOS_USERNAME","NACOS_PASSWORD" }
       if ($MySQL) { $allowed += "MYSQL_HOST","MYSQL_PORT","MYSQL_USERNAME","MYSQL_PASSWORD" }
       if (Test-Path -LiteralPath .env -PathType Leaf) {
@@ -78,17 +81,7 @@ try {
       $profiles += "nacos"
     }
     if ($MySQL) {
-      if (!$env:MYSQL_USERNAME -and !$env:MYSQL_PASSWORD -and !$env:MYSQL_HOST -and !$env:MYSQL_PORT -and (Test-Path .mysql-demo/reader)) {
-        if (Test-Path .mysql-demo/writer) {
-          $env:MYSQL_USERNAME="draft_writer"
-          $env:MYSQL_PASSWORD=Get-Content .mysql-demo/writer
-        } else {
-        $env:MYSQL_USERNAME="draft_reader"
-        $env:MYSQL_PASSWORD=Get-Content .mysql-demo/reader
-        }
-        $loadedKeys += "MYSQL_USERNAME","MYSQL_PASSWORD"
-      }
-      if (!$env:MYSQL_USERNAME -or !$env:MYSQL_PASSWORD) {throw "Run mysql-demo.ps1 or configure MYSQL_*"}
+      if (!$env:MYSQL_USERNAME -or !$env:MYSQL_PASSWORD) {throw "Configure MYSQL_USERNAME and MYSQL_PASSWORD in .env"}
       $profiles += "mysql"
     }
     if ($profiles.Count) { $profileArgs += "--spring.profiles.active=" + ($profiles -join ",") }

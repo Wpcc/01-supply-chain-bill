@@ -2,74 +2,33 @@
 
 本仓库是独立教学复现。仅使用虚构票据和本地服务。以下九节分别记录原项目线索、复现设计及验证方法。同事口述与截图提供背景，不能用作线上配置、实测报告或个人职责证明。
 
-## 第一步 · 启动两项服务
+## 第一步 · 本机环境启动
 
-用 IDEA 打开当前目录的 pom.xml，项目 SDK 与 Maven Runner 都选 JDK 17。命令行需 Maven 3.9。脚本优先采用 JDK17_HOME，其次尝试本机 D:\soft\Java\jdk-17.0.3.1，最后检查 JAVA_HOME。也可给每条命令加 -Jdk '你的 JDK 17 目录'。不改变系统默认 Java。
+在 D:\code\interview-all\01-supply-chain-bill 打开 PowerShell。使用本机 JDK 17、Maven 3.9、MySQL、Redis 和 Nacos。脚本优先读取 JDK17_HOME，其次使用 D:\soft\Java\jdk-17.0.3.1 或 JAVA_HOME。旧版 mysql-demo.ps1 和 prepare-locks.ps1 仅供历史隔离实验，正常开发不要执行。
 
-三个 PowerShell 窗口均先执行 `Set-Location D:\code\interview-all\01-supply-chain-bill`。
+| 依赖 | 地址 | 使用者 |
+|---|---|---|
+| MySQL | 127.0.0.1:3306 / draft_store | draft-store |
+| Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
+| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 两个服务 |
 
-1. 窗口 A 构建并启动库存提供方，等待 StoreApplication 启动完成。
-   ```powershell
-   .\demo.ps1 build
-   .\demo.ps1 store
-   ```
-2. 窗口 B 启动业务消费方，等待 BusinessApplication 启动完成。
-   ```powershell
-   .\demo.ps1 business
-   ```
-3. 窗口 C 查看库存并运行接口检查。用 Ctrl+C 分别停止两个服务。
-   ```powershell
-   Invoke-RestMethod http://127.0.0.1:8081/api/tickets/DEMO001
-   .\demo.ps1 check
-   ```
-
-首次构建从 Maven Central 取依赖，脚本通过 local-settings.xml 替换 Maven 全局设置，使用用户目录 .m2/repository 缓存。缓存齐全后可用 `.\demo.ps1 build -Offline`。只启动子模块生成的 0.3.0 JAR。legacy/ 为旧单体草稿，未纳入构建。
-
-| 请求票号 | HTTP | 预期结果 | 学习目标 |
-|---|---:|---|---|
-| DEMO001 | 200 | AVAILABLE | 库存可用 |
-| DEMO002 | 200 | LOCKED | 已锁定 |
-| DEMO999 | 404 | NOT_FOUND | 票号格式正确，库存中无记录 |
-| bad | 400 | INVALID_TICKET | 入口拦截，不调用库存服务 |
-
-动手排障：关掉窗口 A 的服务，再查询 DEMO001，预期 HTTP 503。恢复 A 后等待 Dubbo 重连。用返回的 traceId 搜索两端日志。
+1. 使用本机已配置的 MySQL 和 Redis。若 Nacos 未启动，在独立窗口执行 `$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'` 和 `& D:\soft\nacos\bin\startup.cmd -m standalone`。保留鉴权。
+2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。两端均启用 nacos，库存端还启用 mysql、redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
+3. 已有三张表时跳过初始化。全新环境需先创建空库 draft_store，依次导入 draft-store/src/main/resources 下的 schema.sql、locks.sql 和 data.sql。应用不会自动建表或覆盖本机数据。需有三表查询、库存状态和版本更新、锁记录插入和释放、流水插入权限。
+4. 窗口 A 执行 `.\demo.ps1 build`，再执行 `.\demo.ps1 store`。等待 StoreApplication 完成启动。
+5. 窗口 B 执行 `.\demo.ps1 business`。窗口 C 执行 `.\demo.ps1 check`，检查依赖下文五条样例数据和开启的查询开关。Ctrl+C 停止项目进程。
 
 ```powershell
 $r = Invoke-RestMethod http://127.0.0.1:8081/api/tickets/DEMO001
 Select-String -Path .\logs\draft-*.log -SimpleMatch $r.traceId
 ```
 
-若直连启动报 20880 Address already in use，不要停止未知进程。窗口 A 启动前设置 `$env:STORE_PORT='20881'`，窗口 B 启动前设置 `$env:INVENTORY_URL='dubbo://127.0.0.1:20881'`。本机已在这组备用端口通过四项检查。进入第二步前打开新终端，避免 INVENTORY_URL 覆盖注册发现。Dubbo 可能监听所有网卡，限可信本机开发环境使用。
-
-## 第二步 · 从直连切换到 Nacos
-
-前提：关闭前一课的两个 Java 进程。使用本机已初始化的 Nacos 3.3.1 单机实例。若未启动，在单独的 PowerShell 执行以下命令，保留已有的鉴权设置。
-
-```powershell
-$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'
-Set-Location D:\soft\nacos\bin
-.\startup.cmd -m standalone
-```
-
-浏览器打开 http://127.0.0.1:8080/ 登录控制台。8081 是项目业务接口，8848 是客户端连接的服务端口，9848 是客户端 gRPC 端口。项目使用 Nacos Java SDK 2.5.1。使用有对应命名和配置权限的开发账号，密码不写入仓库。
+## 第二步 · Nacos 注册和配置
 
 ### 2A 服务发现
 
-在工程目录执行 `.\demo.ps1 build`。首次使用时在项目根目录编辑 `.env`，填入本地 Nacos 用户名和密码并保存为 UTF-8。新检出项目若缺少该文件，可执行以下命令创建模板。
-
-```powershell
-if (!(Test-Path .env)) { Copy-Item .env.example .env }
-notepad .env
-```
-
-仅带 `-Nacos` 启动服务时，脚本读取 NACOS_SERVER_ADDR、NACOS_USERNAME、NACOS_PASSWORD。已有环境变量优先，脚本退出时清除本次加载的值。密码中的 #、$、= 按原文保留，首尾空格请用成对引号包裹。注释单独一行。`.env` 为明文，仅保存在本机。IDEA 直接运行 Java 主类不会执行脚本。
-
-- 窗口 A 执行 `.\demo.ps1 store -Nacos`。若要验证服务发现，可先执行 `$env:STORE_PORT='20881'`，将默认端口 20880 换到 20881。
-- 控制台选择 public 命名空间，在服务列表搜索 demo.api.Inventory，查看健康实例的端口。注册分组为 DRAFT_DEMO。
-- 窗口 B 执行 `.\demo.ps1 business -Nacos`。无需告诉业务端新的库存端口。
-- 窗口 C 执行 `.\demo.ps1 check`。若之前暂停过查询，请先执行下节恢复操作。
-
-原理：-Nacos 启用 application-nacos.properties，覆盖默认的 N/A 并清空 inventory.url。采用接口级注册（register-mode=interface）。提供方按 demo.api.Inventory 注册，消费方按同一接口订阅提供者地址，消费者按地址直接发起 RPC。Nacos 不转发票据请求。曾试用 instance 模式并关闭元数据中心，出现 No interface-apps mapping，导致消费端收到空地址列表。若改为应用级发现，应先配置接口到应用的映射。若报 STORE_UNAVAILABLE，依次检查两端 profile、注册分组、服务实例健康状态、注册地址是否可达。
+在控制台 public 命名空间的 DRAFT_DEMO 分组查找 demo.api.Inventory。默认库存端口 20880。可在窗口 A 启动前设置 `$env:STORE_PORT='20881'` 验证发现过程，业务端不需要跟着改地址。
+默认启用 application-nacos.properties，覆盖默认的 N/A 并清空 inventory.url。采用接口级注册（register-mode=interface）。提供方按 demo.api.Inventory 注册，消费方按同一接口订阅提供者地址，消费者按地址直接发起 RPC。Nacos 不转发票据请求。曾试用 instance 模式并关闭元数据中心，出现 No interface-apps mapping，导致消费端收到空地址列表。若改为应用级发现，应先配置接口到应用的映射。若报 STORE_UNAVAILABLE，依次检查两端 profile、注册分组、服务实例健康状态、注册地址是否可达。
 
 ### 2B 配置变更
 
@@ -92,41 +51,7 @@ Get-Content .\logs\draft-business.log -Tail 15
 
 QueryPolicy 使用 getConfigAndSignListener 获取初值和订阅更新，回调解析属性后更新 volatile 开关。请求线程直接读取内存。配置缺失或删除恢复默认开启，非法布尔值保留最近有效值。仅适合本地演示开关，不可用于权限、资金或额度控制。此处通过 SDK 加载指定业务配置，未自动刷新所有 Spring 属性，也未开启 Dubbo 治理规则配置。
 
-恢复直连：停止两端，窗口 A 移除可选端口覆盖 `Remove-Item Env:STORE_PORT -ErrorAction SilentlyContinue`，按第一步不带 -Nacos 启动。直连模式不读取远程开关。
-
 ## 第三步 · MySQL、MyBatis 与票据归属
-
-从 0.2.0 开始，Inventory.status 增加 tenantId、enterpriseId。两个服务必须同时升级。默认 H2 每次启动重建五行演示数据，MySQL 只在创建独立实例时初始化一次。两种模式共用 [表结构](draft-store/src/main/resources/schema.sql)、[样例](draft-store/src/main/resources/data.sql) 和 [查询 SQL](draft-store/src/main/resources/mapper/InventoryMapper.xml)。
-
-### 3A 运行隔离的本地 MySQL
-
-以下命令均在项目目录执行，要求 Windows 的 PATH 中有 MySQL 8 的 mysqld.exe。测试机上 8081 已被占用，本节使用备用端口。若 .env 或进程环境已有 MYSQL_*，这些值会优先选择自有数据库，使用演示库时应保持这四项未设置。打开新终端避免继承其他课程的配置。
-
-1. 窗口 A 执行 `.\demo.ps1 build`，再执行 `.\mysql-demo.ps1`。等 .mysql-demo/mysql.log 出现本次启动的 ready for connections。脚本忽略全局 my.ini，仅监听 127.0.0.1:13306。勿将 .mysql-demo 的数据库、初始化文件、日志和本地明文口令上传。若首次启动异常，请检查日志，避免在已初始化的数据目录上重复执行建表脚本。
-2. 窗口 B 启动库存服务。脚本默认使用只读账号 draft_reader，第四步准备完成后优先使用 draft_writer，生产部署需独立管理凭据。
-   ```powershell
-   $env:STORE_PORT='20883'
-   .\demo.ps1 store -MySQL
-   ```
-3. 窗口 C 启动业务服务。
-   ```powershell
-   $env:SERVER_PORT='18083'
-   $env:INVENTORY_URL='dubbo://127.0.0.1:20883'
-   .\demo.ps1 business
-   ```
-4. 窗口 D 对比相同票号，再跑 11 项检查。
-   ```powershell
-   $env:SERVER_PORT='18083'
-   $url='http://127.0.0.1:18083/api/tickets/DEMO001'
-   Invoke-RestMethod $url -Headers @{'X-Demo-User'='alice'}
-   Invoke-RestMethod $url -Headers @{'X-Demo-User'='bob'}
-   .\demo.ps1 check
-   ```
-5. 结束后先在 C、B 按 Ctrl+C，再在 A 停止 MySQL。再次启动将复用相同目录。
-
-使用现有开发库时，在专用空库 draft_store 中依次执行 schema.sql、data.sql，并创建只有该表 SELECT 权限的账号。设置 MYSQL_HOST、MYSQL_PORT、MYSQL_USERNAME、MYSQL_PASSWORD。MySQL 模式不自动执行 SQL。与第二步组合时，B 使用 `.\demo.ps1 store -MySQL -Nacos`，C 在全新终端中仅设置 SERVER_PORT，再执行 `.\demo.ps1 business -Nacos`。避免 INVENTORY_URL 环境变量覆盖服务发现。当前实测为直连模式下的 MySQL 和 H2。
-
-### 3B 跟一次调用
 
 TicketController 根据演示用户映射身份 → Dubbo Inventory.status 传递两个归属编号和票号 → InventoryService 调用 InventoryMapper → MyBatis 用参数绑定查询 draft_store.bill_inventory → 无匹配统一返回 404。业务服务无须连接库存库。后续信托申请由 draft_business 管理，当前只创建库存库。
 
@@ -142,17 +67,15 @@ TicketController 根据演示用户映射身份 → Dubbo Inventory.status 传�
 
 0.3.0 新增 Inventory.reserve，需同时构建和重启两端。只对虚构票据做本地实验。这里的 TRUST 和 DISCOUNT 代表两类申请的库存操作，未发起真实信托、银行融资或审批。请求头仍为演示身份，禁止对外开放。
 
-### 4A 用数据库完成一次抢票
+### 4A 并发实验
 
-- 最快体验：按第一步启动默认 H2 双服务，然后执行 `.\check-locks.ps1 -Port 8081`。H2 在启动时加载 locks.sql。
-- 持久化实验：按第三步启动项目独立 MySQL，待就绪后在项目目录运行一次 `.\prepare-locks.ps1`。它核对数据目录，在 draft_store 增建两张表和本地最小权限写账号，保留原始数据及只读账号。再按第三步启动 B、C，执行 `.\check-locks.ps1 -Port 18083`。不要设置其他 MYSQL_* 覆盖本地账号。
-- 如使用自行配置的开发库，先执行 [locks.sql](draft-store/src/main/resources/locks.sql)，为应用账号分配 prepare-locks.ps1 列出的权限。未升级的只读账号无法锁票。
-- 测试前 alice 的 DEMO001 必须可用。脚本同时发出两个 HTTP 请求，预期一次 LOCKED、一次 OCCUPIED。随后它重放请求、尝试跨租户和跨企业解锁、模拟失败释放、重新锁定和重放旧通知。最终库存恢复 AVAILABLE，新增两条申请记录及四条流水。脚本中途异常时，可根据输出的 Run 后缀在数据库查出实际占用者，再用原编号和用途释放，不要手改状态。
+仅在确认本机 draft_store 是开发数据后运行 `.\check-locks.ps1`。脚本会修改 DEMO001 的状态和版本，留下申请与流水。正常结束时恢复可用状态。
+测试前 alice 的 DEMO001 必须可用。脚本同时发出两个 HTTP 请求，预期一次 LOCKED、一次 OCCUPIED。随后它重放请求、尝试跨租户和跨企业解锁、模拟失败释放、重新锁定和重放旧通知。最终库存恢复 AVAILABLE，新增两条申请记录及四条流水。脚本中途异常时，可根据输出的 Run 后缀在数据库查出实际占用者，再用原编号和用途释放，不要手改状态。
 
-### 4B 手工复现（第三步端口）
+### 4B 手工复现
 
 ```powershell
-$url='http://127.0.0.1:18083/api/tickets/DEMO001'
+$url='http://127.0.0.1:8081/api/tickets/DEMO001'
 $ref=[guid]::NewGuid().ToString('N').ToUpperInvariant()
 $payload=@{requestId=$ref;purpose='TRUST'} | ConvertTo-Json
 Invoke-RestMethod "$url/lock" -Method Post -ContentType application/json -Body $payload
@@ -162,16 +85,17 @@ Invoke-RestMethod "$url/release" -Method Post -ContentType application/json -Bod
 
 申请编号为同一租户、企业下唯一的 1～64 位大写字母、数字、下划线或短横线。成功占用后绑定票号与用途。同一编号重放返回当前申请状态，释放后再重放不会重新扣票。不同票或用途复用已绑定编号返回 409 KEY_CONFLICT。未持有该票的申请不能释放。409 OCCUPIED 不产生申请记录。503 BUSY 或 STORE_UNAVAILABLE 时保留原编号核对结果，超时不代表失败。release 用于已确认的失败或取消；乱序通知、审批和自动补偿尚未接入。
 
-### 4C 再启用 Redisson
+### 4C Redis 如何区分服务
 
-在独立终端运行本地 Redis，或用 REDIS_HOST、REDIS_PORT、REDIS_PASSWORD 指向专用测试实例。默认端口 16379。进程环境优先于 .env。
+本机单机 Redis 配置了 16 个逻辑库，连接可用 SELECT 0 至 SELECT 15 选择。应用通过 REDIS_DATABASE 配置 Redisson，默认 DB 0。逻辑库共享内存、持久化和进程故障范围。Redis Cluster 只支持 DB 0。本项目优先按业务资源划分键空间。
 
-```powershell
-redis-server.exe --bind 127.0.0.1 --port 16379 --appendonly no
-```
+| 键示例 | 所属资源 |
+|---|---|
+| draft:inventory:1:101:DEMO001 | 已实现，租户 1、企业 101 的库存锁 |
+| draft:business:order:1:101:TX001 | 预留，业务订单缓存 |
+| draft:sys:session:1:U001 | 预留，登录会话 |
 
-将 B 窗口的启动命令换为 `.\demo.ps1 store -MySQL -Redis`，等待启动并重新运行并发检查。三个开关可以和 -Nacos 组合，使用服务发现时不要设置 INVENTORY_URL。
-
+信托和贴现必须使用同一实例、同一逻辑库和同一个库存键，不能各自独立加锁。库存锁只在事务期间存在，业务占用以 MySQL 记录为准。用 `redis-cli -n 0 --scan --pattern "draft:inventory:*"` 查看瞬时锁，空结果正常。不要清空共享逻辑库。
 1. [Reservations](draft-store/src/main/java/demo/store/Reservations.java) 使用租户、企业、票号拼锁键。两种业务共用一个键，最多等待 600ms，取得锁后才开启事务，完成提交或回滚后释放。未开启 Redis 时直接进入事务。
 2. [ReservationMapper](draft-store/src/main/java/demo/store/ReservationMapper.java) 用原状态和 version 做条件更新，成功才修改占用记录并追加流水。数据库事务将三步绑定；失败时全部回滚。库存锁在数据库中持续存在，Redis 锁仅协调短时间的请求。
 3. 按 request_id 查申请和流水，按 trace_id 关联两端日志。inventory_version 每次真实变更递增。预置的 DEMO002 只有锁定状态，没有可供释放的申请，实验请用 DEMO001。
@@ -200,7 +124,7 @@ SELECT request_id, event_type, inventory_version, trace_id FROM inventory_flow
 | 模块 | 职责 |
 |---|---|
 | draft-common | 公共接口 Inventory，作为依赖引入 |
-| draft-store | 票据台账、持有和库存，MyBatis 查询 H2 或 MySQL |
+| draft-store | 票据台账、持有和库存，MyBatis 查询本机 MySQL |
 | draft-business | 票据业务编排，当前提供 HTTP 查询并消费 Dubbo 接口 |
 | draft-gateway | 入口鉴权、路由、对外 API |
 | draft-spypc | 企业端 BFF，聚合页面所需数据 |
@@ -218,7 +142,7 @@ SELECT request_id, event_type, inventory_version, trace_id FROM inventory_flow
 
 ## 3. 调用架构与运维
 
-默认直连路径：浏览器 → HTTP 8081 → TicketController → Inventory 接口 → Dubbo 20880 → InventoryService。每次合法查询一次 RPC，超时 2 秒，关闭自动重试。以直连排除注册中心配置干扰。
+默认调用路径：浏览器 → HTTP 8081 → TicketController → Inventory 接口 → Dubbo 20880 → InventoryService。每次合法查询一次 RPC，超时 2 秒，关闭自动重试。Dubbo 通过 Nacos 发现库存实例。
 
 目标结构（箭头代表建议依赖，具体以接口设计为准）：
 
