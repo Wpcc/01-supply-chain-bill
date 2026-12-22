@@ -160,9 +160,22 @@ Invoke-RestMethod "$url/withdraw" -Method Post -Headers $headers
 - 业务日期使用上海时区，当天或未来且严格早于每张票的到期日。只接受整票，金额从库存读取。每单 1～20 张是本次演示限制，受托方暂用名称，尚未对接企业主数据、合同、资金账户、审批引擎或票交所。
 - requestId 在租户和企业内唯一，允许 1～48 位大写字母、数字、下划线和短横线。同一请求换序重放返回原申请；改内容复用编号返回 409。确认失败后另用新编号申请。
 
+### 5A.1 提交前独立预校验
+
+用 PowerShell 7 调用 `POST /api/trust/transfers/precheck`，无需申请号或受托方。两端需同时重新构建并重启，端口按实际修改。
+
+```powershell
+$body = @{businessDate=(Get-Date -Format yyyy-MM-dd);tickets=@('DEMO501','DEMO502')} | ConvertTo-Json
+Invoke-RestMethod http://127.0.0.1:8081/api/trust/transfers/precheck -Method Post -Headers @{'X-Demo-User'='trust-demo'} -ContentType application/json -Body $body -SkipHttpErrorCheck
+```
+
+预校验按租户和企业执行一次参数化 IN 查询，不锁票、不写表。200 OK 表示此刻可用；400 表示输入不合法；409 REJECTED 通过 reason 返回首个失败原因，例如 PLEDGED:DEMO505；503 UNAVAILABLE 表示库存服务调用异常。预校验失败没有申请号，不会由定时任务补偿。
+
+正式提交先核对已有 requestId，内容相同则复用原单。新请求自动执行预校验，无需前端先调用。若预校验被拒，会再查一次相同请求，防止并发重试被自己的锁误拦。正式锁票仍在事务内重新检查，若此时被抢占会保留 FAILED 申请。修改库存服务后先部署提供方，再部署业务端。
+
 ### 5B 两个数据库如何保持一致
 
-1. [业务端](draft-business/src/main/java/demo/business/TrustApplications.java) 用本地事务保存 LOCKING 主单和逐票明细，提交后才发起一次 Dubbo 批量调用。
+1. 新请求通过 Dubbo 预校验后，[业务端](draft-business/src/main/java/demo/business/TrustApplications.java) 用本地事务保存 LOCKING 主单和逐票明细，提交后再调用 Dubbo 批量锁票。
 2. [库存端](draft-store/src/main/java/demo/store/TrustInventoryService.java) 按申请号记录批次，按票号排序并用 SELECT FOR UPDATE 锁定行。校验整批后在同一事务中更新状态、版本、占用记录、流水和批次结果。单票和批量都由同一库存行及版本约束。批量操作不再叠加多把 Redis 锁。
 3. 全批成功后业务端保存逐票金额及总额，转 PENDING_APPROVAL；明确拒绝则为 FAILED，reason 标出首个失败票。撤回从 RELEASING 进入 WITHDRAWN。旧请求重放不会重新占票。
 4. 跨库采用最终一致性。未确认的调用返回 HTTP 202，可按申请号查询。定时任务每 15 秒扫描超过 15 秒的中间态，每轮最多 10 单，用相同申请号重试。结果未知时不要改编号重提。长期异常要查日志，当前没有自动告警或人工处置台。

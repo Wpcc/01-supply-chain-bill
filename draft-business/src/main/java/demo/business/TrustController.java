@@ -28,15 +28,55 @@ public class TrustController {
         return owner;
     }
 
+    record Preview(java.time.LocalDate businessDate, List<String> tickets) {
+        List<String> validatedTickets() {
+            if (businessDate==null || tickets==null || tickets.isEmpty() || tickets.size()>20
+                    || tickets.stream().anyMatch(t -> t==null || !t.matches("DEMO[0-9]{3}"))
+                    || new HashSet<>(tickets).size()!=tickets.size()) throw new ResponseStatusException(BAD_REQUEST);
+            return tickets.stream().sorted().toList();
+        }
+    }
+
+    record Check(String status, String reason, String traceId) {}
+
+    @PostMapping("/precheck")
+    ResponseEntity<Check> preview(@RequestHeader("X-Demo-User") String user, @RequestBody Preview input) {
+        return check(owner(user),input.businessDate(),input.validatedTickets());
+    }
+
+    private ResponseEntity<Check> check(Owner owner, java.time.LocalDate date, List<String> tickets) {
+        String trace = UUID.randomUUID().toString();
+        String result;
+        try {
+            result = inventory.preCheck(owner.tenant(),owner.enterprise(),date.toString(),new ArrayList<>(tickets),trace);
+        } catch (RuntimeException e) {
+            log.error("traceId={} trust precheck unavailable",trace,e);
+            result = null;
+        }
+        var response = ResponseEntity.status(result == null ? SERVICE_UNAVAILABLE : "OK".equals(result) ? OK : CONFLICT)
+                .header("X-Trace-Id",trace);
+        if (result == null) return response.body(new Check("UNAVAILABLE","STORE_UNAVAILABLE",trace));
+        if ("OK".equals(result)) return response.body(new Check("OK",null,trace));
+        return response.body(new Check("REJECTED",result,trace));
+    }
+
     @PostMapping
-    ResponseEntity<Application> submit(@RequestHeader("X-Demo-User") String user, @RequestBody Form f) {
+    ResponseEntity<?> submit(@RequestHeader("X-Demo-User") String user, @RequestBody Form f) {
         Owner owner = owner(user);
-        if (f.requestId()==null || !f.requestId().matches("[A-Z0-9_-]{1,48}") || f.businessDate()==null
-                || f.trustee()==null || f.trustee().isBlank() || f.trustee().length()>80
-                || f.tickets()==null || f.tickets().isEmpty() || f.tickets().size()>20
-                || f.tickets().stream().anyMatch(t -> t==null || !t.matches("DEMO[0-9]{3}"))
-                || new HashSet<>(f.tickets()).size()!=f.tickets().size()) throw new ResponseStatusException(BAD_REQUEST);
-        var form = new Form(f.requestId(),f.trustee().trim(),f.businessDate(),f.tickets().stream().sorted().toList());
+        if (f.requestId()==null || !f.requestId().matches("[A-Z0-9_-]{1,48}")
+                || f.trustee()==null || f.trustee().isBlank() || f.trustee().length()>80)
+            throw new ResponseStatusException(BAD_REQUEST);
+        var form = new Form(f.requestId(),f.trustee().trim(),f.businessDate(),
+                new Preview(f.businessDate(),f.tickets()).validatedTickets());
+        var existing = forms.findExisting(owner,form);
+        if (existing.isPresent()) return advance(owner,existing.get());
+        var verdict = check(owner,form.businessDate(),form.tickets());
+        if (!verdict.getStatusCode().is2xxSuccessful()) {
+            // A concurrent submit may have locked the tickets for this same request.
+            existing = forms.findExisting(owner,form);
+            if (existing.isPresent()) return advance(owner,existing.get());
+            return verdict;
+        }
         return advance(owner,forms.create(owner,form));
     }
 

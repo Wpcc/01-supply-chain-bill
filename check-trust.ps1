@@ -18,6 +18,12 @@ function Assert-Inventory($number,$expected){
     if($row.status -ne $expected){throw "Unexpected inventory $number $($row.status)"}
 }
 $first=New-TrustBody $key @('DEMO502','DEMO501')
+$preview=Invoke-TrustTest '/precheck' POST (@{businessDate=$today;tickets=@('DEMO502','DEMO501')} | ConvertTo-Json) 200
+if($preview.status -ne 'OK' -or !$preview.traceId){throw 'Precheck failed'}
+Assert-Inventory DEMO501 AVAILABLE
+$foreign=Invoke-TrustTest '/precheck' POST $first 409 alice
+if($foreign.reason -ne 'NOT_FOUND:DEMO501'){throw 'Precheck scope'}
+$null=Invoke-TrustTest '/precheck' POST (New-TrustBody $key @('DEMO501','DEMO501')) 400
 $app=Invoke-TrustTest '' POST $first 200
 $no=$app.applyNo
 Write-Host "applyNo=$no"
@@ -34,7 +40,7 @@ try {
     foreach($case in '502 OCCUPIED','504 MATURED','505 PLEDGED','999 NOT_FOUND'){
         $suffix,$reason=$case.Split(' ')
         $failed=Invoke-TrustTest '' POST (New-TrustBody "$suffix$key" @('DEMO503',"DEMO$suffix")) 409
-        if($failed.status -ne 'FAILED' -or $failed.reason -ne "${reason}:DEMO$suffix"){throw "Wrong reason $($failed.reason)"}
+        if($failed.status -ne 'REJECTED' -or $failed.applyNo -or $failed.reason -ne "${reason}:DEMO$suffix"){throw "Wrong reason $($failed.reason)"}
         Assert-Inventory DEMO503 AVAILABLE
         Write-Host "PASS $reason, DEMO503 available"
     }

@@ -26,6 +26,46 @@ public class TrustInventoryService implements TrustInventory {
 
     private record Bill(String state, int version, BigDecimal face, LocalDate due, boolean pledged) {}
 
+    private static String rejection(Bill bill, String ticket, LocalDate date) {
+        if (bill == null) return "NOT_FOUND:" + ticket;
+        if (!"AVAILABLE".equals(bill.state())) return "OCCUPIED:" + ticket;
+        if (bill.due()==null || bill.face().signum()<=0) return "INCOMPLETE:" + ticket;
+        if (!date.isBefore(bill.due())) return "MATURED:" + ticket;
+        if (bill.pledged()) return "PLEDGED:" + ticket;
+        return null;
+    }
+
+    @Override
+    public String preCheck(long tenant, long enterprise, String date, List<String> tickets, String traceId) {
+        if (tenant <= 0 || enterprise <= 0 || tickets == null || tickets.isEmpty() || tickets.size()>20
+                || tickets.stream().anyMatch(t -> t == null || !t.matches("DEMO[0-9]{3}"))
+                || new HashSet<>(tickets).size()!=tickets.size()) {
+            throw new IllegalArgumentException("Invalid trust batch");
+        }
+        LocalDate day = LocalDate.parse(date);
+        if (day.isBefore(LocalDate.now(ZoneId.of("Asia/Shanghai")))) return "INVALID_DATE";
+        var args = new ArrayList<Object>();
+        args.add(tenant);
+        args.add(enterprise);
+        args.addAll(tickets);
+        String markers = String.join(",", Collections.nCopies(tickets.size(), "?"));
+        Map<String,Bill> bills = new HashMap<>();
+        jdbc.query("""
+            SELECT b.ticket_no,b.status,b.version,b.face_amount,t.maturity,t.pledged
+            FROM bill_inventory b LEFT JOIN inventory_terms t ON t.inventory_id=b.id
+            WHERE b.tenant_id=? AND b.enterprise_id=? AND b.ticket_no IN (%s)
+            """.formatted(markers), rs -> {
+                bills.put(rs.getString("ticket_no"), new Bill(rs.getString("status"),rs.getInt("version"),
+                        rs.getBigDecimal("face_amount"),rs.getObject("maturity",LocalDate.class),rs.getBoolean("pledged")));
+            }, args.toArray());
+        log.info("traceId={} trust precheck count={}",traceId,tickets.size());
+        for (String ticket : tickets) {
+            String reason = rejection(bills.get(ticket), ticket, day);
+            if (reason != null) return reason;
+        }
+        return "OK";
+    }
+
     @Override
     public Map<String,String> process(long tenant, long enterprise, String applyNo, String date,
                                       List<String> tickets, boolean release, String traceId) {
@@ -83,10 +123,8 @@ public class TrustInventoryService implements TrustInventory {
             if (rows.isEmpty()) return "NOT_FOUND:" + ticket;
             Bill bill = rows.get(0);
             if (!release) {
-                if (!"AVAILABLE".equals(bill.state())) return "OCCUPIED:" + ticket;
-                if (bill.due()==null || bill.face().signum()<=0) return "INCOMPLETE:" + ticket;
-                if (!date.isBefore(bill.due())) return "MATURED:" + ticket;
-                if (bill.pledged()) return "PLEDGED:" + ticket;
+                String reason = rejection(bill, ticket, date);
+                if (reason != null) return reason;
             }
             bills.add(bill);
         }

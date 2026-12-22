@@ -37,7 +37,18 @@ class TrustApplications {
                 db.update("INSERT INTO trust_detail(apply_no,ticket_no) VALUES(?,?)",no,ticket);
             }
         }
-        Application app = get(owner,no);
+        return checked(get(owner,no), form);
+    }
+
+    @Transactional(readOnly=true)
+    public Optional<Application> findExisting(Owner owner, Form form) {
+        return db.queryForList("""
+            SELECT apply_no FROM trust_apply WHERE tenant_id=? AND enterprise_id=? AND request_id=?
+            """, String.class, owner.tenant(), owner.enterprise(), form.requestId())
+                .stream().findFirst().map(no -> checked(get(owner,no), form));
+    }
+
+    private Application checked(Application app, Form form) {
         if (!app.tickets().equals(form.tickets()) || !app.trustee().equals(form.trustee())
                 || !app.businessDate().equals(form.businessDate())) {
             throw new ResponseStatusException(CONFLICT,"KEY_CONFLICT");
