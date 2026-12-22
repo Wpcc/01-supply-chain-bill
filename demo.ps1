@@ -42,11 +42,12 @@ try {
     } finally {$client.Dispose()}
     return
   } else {
-    # Both services use local Nacos. Only store owns MySQL and Redis.
+    # Both services use local Nacos. Each service owns a MySQL database. Only store uses Redis.
     $Nacos = $true
+    $MySQL = $true
     if ($Task -eq "store") { $MySQL = $true; $Redis = $true }
     $profileArgs = @()
-    if (($MySQL -or $Redis) -and $Task -ne "store") { throw "Use -MySQL or -Redis only on store" }
+    if ($Redis -and $Task -ne "store") { throw "Use -Redis only on store" }
     if ($Nacos -or $MySQL -or $Redis) {
       $allowed = @()
       if ($Redis) { $allowed += "REDIS_HOST","REDIS_PORT","REDIS_PASSWORD","REDIS_DATABASE" }
@@ -85,7 +86,7 @@ try {
       $profiles += "mysql"
     }
     if ($profiles.Count) { $profileArgs += "--spring.profiles.active=" + ($profiles -join ",") }
-    & "$Jdk/bin/java.exe" -jar "draft-$Task/target/draft-$Task-0.3.0.jar" @profileArgs
+    & "$Jdk/bin/java.exe" -jar "draft-$Task/target/draft-$Task-0.4.0.jar" @profileArgs
   }
   if ($LASTEXITCODE) {throw "$Task failed ($LASTEXITCODE)"}
 } finally {
@@ -93,3 +94,4 @@ try {
   $env:JAVA_HOME=$oldHome
   Pop-Location
 }
+

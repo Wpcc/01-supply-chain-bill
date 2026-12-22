@@ -1,0 +1,109 @@
+package demo.business;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.*;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.server.ResponseStatusException;
+import static org.springframework.http.HttpStatus.*;
+
+@Repository
+class TrustApplications {
+    record Item(String ticket, BigDecimal amount) {}
+    record Form(String requestId, String trustee, LocalDate businessDate, List<String> tickets) {}
+    record Application(String applyNo, String requestId, String trustee, LocalDate businessDate,
+                       String status, String reason, BigDecimal totalAmount, List<Item> details) {
+        List<String> tickets() { return details.stream().map(Item::ticket).toList(); }
+    }
+    record Pending(Owner owner, String no) {}
+
+    private final JdbcTemplate db;
+    TrustApplications(JdbcTemplate db) { this.db = db; }
+
+    @Transactional
+    public Application create(Owner owner, Form form) {
+        String id = UUID.randomUUID().toString();
+        db.update("""
+            INSERT INTO trust_apply(apply_no,tenant_id,enterprise_id,request_id,trustee,business_date,status)
+            VALUES(?,?,?,?,?,?,'LOCKING') ON DUPLICATE KEY UPDATE request_id=request_id
+            """,id,owner.tenant(),owner.enterprise(),form.requestId(),form.trustee(),form.businessDate());
+        String no = db.queryForObject("""
+            SELECT apply_no FROM trust_apply WHERE tenant_id=? AND enterprise_id=? AND request_id=? FOR UPDATE
+            """,String.class,owner.tenant(),owner.enterprise(),form.requestId());
+        if (id.equals(no)) {
+            for (String ticket : form.tickets()) {
+                db.update("INSERT INTO trust_detail(apply_no,ticket_no) VALUES(?,?)",no,ticket);
+            }
+        }
+        Application app = get(owner,no);
+        if (!app.tickets().equals(form.tickets()) || !app.trustee().equals(form.trustee())
+                || !app.businessDate().equals(form.businessDate())) {
+            throw new ResponseStatusException(CONFLICT,"KEY_CONFLICT");
+        }
+        return app;
+    }
+
+    @Transactional(readOnly=true)
+    public Application get(Owner owner, String no) {
+        var rows = db.queryForList("""
+            SELECT * FROM trust_apply WHERE apply_no=? AND tenant_id=? AND enterprise_id=?
+            """,no,owner.tenant(),owner.enterprise());
+        if (rows.isEmpty()) throw new ResponseStatusException(NOT_FOUND);
+        var row = rows.get(0);
+        var details = db.query("SELECT ticket_no,amount FROM trust_detail WHERE apply_no=? ORDER BY ticket_no",
+                (rs,i) -> new Item(rs.getString(1),rs.getBigDecimal(2)),no);
+        return new Application(no,(String)row.get("request_id"),(String)row.get("trustee"),
+                LocalDate.parse(row.get("business_date").toString()),(String)row.get("status"),
+                (String)row.get("reason"),(BigDecimal)row.get("total_amount"),details);
+    }
+
+    @Transactional
+    public Application withdraw(Owner owner, String no) {
+        db.update("""
+            UPDATE trust_apply SET status='RELEASING' WHERE apply_no=? AND tenant_id=? AND enterprise_id=?
+            AND status='PENDING_APPROVAL'
+            """,no,owner.tenant(),owner.enterprise());
+        var app = get(owner,no);
+        if (!Set.of("RELEASING","WITHDRAWN").contains(app.status())) throw new ResponseStatusException(CONFLICT);
+        return app;
+    }
+
+    @Transactional
+    public void finish(Application app, Map<String,String> reply) {
+        String outcome = Objects.requireNonNull(reply.get("result"));
+        if ("RELEASING".equals(app.status())) {
+            if (!"RELEASED".equals(outcome)) throw new IllegalStateException("Unknown release result");
+            db.update("UPDATE trust_apply SET status='WITHDRAWN' WHERE apply_no=? AND status='RELEASING'", app.applyNo());
+        } else if ("LOCKED".equals(outcome)) {
+            BigDecimal total = app.tickets().stream().map(t -> new BigDecimal(reply.get(t)))
+                    .reduce(BigDecimal.ZERO, BigDecimal::add);
+            int updated = db.update("""
+                UPDATE trust_apply SET status='PENDING_APPROVAL',total_amount=?
+                WHERE apply_no=? AND status='LOCKING'
+                """,total,app.applyNo());
+            if (updated == 1) {
+                for (String ticket : app.tickets()) {
+                    db.update("UPDATE trust_detail SET amount=? WHERE apply_no=? AND ticket_no=?",
+                            new BigDecimal(reply.get(ticket)),app.applyNo(),ticket);
+                }
+            }
+        } else if (outcome.matches("INVALID_DATE|(NOT_FOUND|OCCUPIED|INCOMPLETE|MATURED|PLEDGED):DEMO[0-9]{3}")) {
+            db.update("UPDATE trust_apply SET status='FAILED',reason=? WHERE apply_no=? AND status='LOCKING'",
+                    outcome,app.applyNo());
+        } else throw new IllegalStateException("Unrecognized outcome");
+    }
+
+    List<Pending> pending() {
+        return db.query("""
+            SELECT tenant_id,enterprise_id,apply_no FROM trust_apply
+            WHERE status IN ('LOCKING','RELEASING') AND updated_at < NOW() - INTERVAL 15 SECOND
+            ORDER BY updated_at LIMIT 10
+            """,(rs,i) -> new Pending(new Owner(rs.getLong(1),rs.getLong(2)),rs.getString(3)));
+    }
+
+    void defer(Application app) {
+        db.update("UPDATE trust_apply SET updated_at=NOW(3) WHERE apply_no=? AND status=?",app.applyNo(),app.status());
+    }
+}

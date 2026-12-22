@@ -24,17 +24,6 @@ public class TicketController {
 
     record Result(String ticket, String status, String traceId) {}
 
-    // Local fixtures only. Replace with the verified principal when login is integrated.
-    private record Owner(long tenant, long enterprise) {}
-
-    private Owner ownerOf(String user) {
-        return switch (user) {
-            case "alice" -> new Owner(1, 101);
-            case "bob" -> new Owner(2, 101);
-            case "carol" -> new Owner(1, 102);
-            default -> null;
-        };
-    }
     record Mutation(String requestId, String purpose) {}
 
     @PostMapping("/api/tickets/{ticket}/{action:lock|release}")
@@ -42,7 +31,7 @@ public class TicketController {
             @RequestHeader(name="X-Demo-User", defaultValue="alice") String user,
             @RequestBody Mutation body) {
         String traceId = UUID.randomUUID().toString();
-        Owner owner = ownerOf(user);
+        Owner owner = Owner.of(user);
         if (owner == null) return ResponseEntity.status(403).body(new Result(null, "UNKNOWN_USER", traceId));
         String result;
         try {
@@ -67,7 +56,7 @@ public class TicketController {
     public ResponseEntity<Result> query(@PathVariable String ticket,
             @RequestHeader(name="X-Demo-User", defaultValue="alice") String user) {
         String traceId = UUID.randomUUID().toString();
-        Owner owner = ownerOf(user);
+        Owner owner = Owner.of(user);
         if (owner == null) {
             return ResponseEntity.status(403).body(new Result(null, "UNKNOWN_USER", traceId));
         }

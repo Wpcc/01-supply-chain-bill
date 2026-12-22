@@ -1,0 +1,49 @@
+# PowerShell 7. Only uses the trust-demo fixtures.
+param([int]$Port=8081)
+$ErrorActionPreference='Stop'
+$base="http://127.0.0.1:$Port/api"
+$headers=@{'X-Demo-User'='trust-demo'}
+$key=[guid]::NewGuid().ToString('N').ToUpperInvariant()
+$today=Get-Date -Format 'yyyy-MM-dd'
+function Invoke-TrustTest($path,$method,$body,$status,$user='trust-demo'){
+    $r=Invoke-WebRequest "$base/trust/transfers$path" -Method $method -Headers @{'X-Demo-User'=$user} -ContentType 'application/json' -Body $body -SkipHttpErrorCheck
+    if([int]$r.StatusCode -ne $status){throw "Expected $status got $($r.StatusCode): $($r.Content)"}
+    return ($r.Content | ConvertFrom-Json)
+}
+function New-TrustBody($ref,$numbers){
+    return (@{requestId=$ref;trustee='Demo Trustee';businessDate=$today;tickets=$numbers} | ConvertTo-Json)
+}
+function Assert-Inventory($number,$expected){
+    $row=Invoke-RestMethod "$base/tickets/$number" -Headers $headers
+    if($row.status -ne $expected){throw "Unexpected inventory $number $($row.status)"}
+}
+$first=New-TrustBody $key @('DEMO502','DEMO501')
+$app=Invoke-TrustTest '' POST $first 200
+$no=$app.applyNo
+Write-Host "applyNo=$no"
+try {
+    if ($app.status -ne 'PENDING_APPROVAL' -or $app.details.Count -ne 2 -or $app.totalAmount -ne 200000.50) {throw 'Wrong total or state'}
+    Assert-Inventory DEMO501 LOCKED
+    Assert-Inventory DEMO502 LOCKED
+    $again=Invoke-TrustTest '' POST (New-TrustBody $key @('DEMO501','DEMO502')) 200
+    if($again.applyNo -ne $no){throw 'Duplicate order'}
+    $null=Invoke-TrustTest '' POST (New-TrustBody $key @('DEMO503')) 409
+    $null=Invoke-TrustTest "/$no" GET $null 404 alice
+    $null=Invoke-TrustTest "/$no/withdraw" POST $null 404 bob
+    $null=Invoke-TrustTest '' POST (New-TrustBody "D$key" @('DEMO503','DEMO503')) 400
+    foreach($case in '502 OCCUPIED','504 MATURED','505 PLEDGED','999 NOT_FOUND'){
+        $suffix,$reason=$case.Split(' ')
+        $failed=Invoke-TrustTest '' POST (New-TrustBody "$suffix$key" @('DEMO503',"DEMO$suffix")) 409
+        if($failed.status -ne 'FAILED' -or $failed.reason -ne "${reason}:DEMO$suffix"){throw "Wrong reason $($failed.reason)"}
+        Assert-Inventory DEMO503 AVAILABLE
+        Write-Host "PASS $reason, DEMO503 available"
+    }
+} finally {
+    $null=Invoke-TrustTest "/$no/withdraw" POST $null 200
+}
+$null=Invoke-TrustTest "/$no/withdraw" POST $null 200
+$final=Invoke-TrustTest '' POST $first 200
+if($final.status -ne 'WITHDRAWN'){throw 'Stale submit'}
+Assert-Inventory DEMO501 AVAILABLE
+Assert-Inventory DEMO502 AVAILABLE
+Write-Host 'PASS submission, total, replay, scope, withdrawal and release'

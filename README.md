@@ -2,19 +2,42 @@
 
 本仓库是独立教学复现。仅使用虚构票据和本地服务。以下九节分别记录原项目线索、复现设计及验证方法。同事口述与截图提供背景，不能用作线上配置、实测报告或个人职责证明。
 
+## 项目阶段总览
+
+**当前版本 0.4.0 · 已完成阶段 01–05 · 下一步为阶段 06 审批工作流。** 当前有 2 个可启动服务和 1 个共享模块。信托转入可提交、查询和撤回，成功提交后停在 `PENDING_APPROVAL`。审批通过、逐票回执和最终出库尚未实现。
+
+下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
+
+| 阶段 | 进度 | 交付内容 | 主要模块 | 验收条件 |
+|---|---|---|---|---|
+| 01 | 已完成 | Maven 多模块、Dubbo 调用、请求日志 | draft-common、draft-business、draft-store | HTTP 查询可跨进程获取库存，两个服务能按 traceId 查到同一次调用 |
+| 02 | 已完成 | Nacos 服务发现和配置监听 | draft-business、draft-store | 修改库存端口仍能发现服务，发布配置可暂停并恢复查询 |
+| 03 | 已完成 | MySQL 分库基础、MyBatis 库存查询 | draft-store、draft-business | 同一票号按租户和企业隔离，越权查询不返回票据 |
+| 04 | 已完成 | 单票锁定、释放、幂等与并发控制 | draft-store、draft-common、draft-business | 信托与贴现抢同一张票只有一方成功，旧通知不能释放新占用，流水写入失败可回滚 |
+| 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
+| 06 | 下一步 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复回调不重复执行 |
+| 07 | 规划中 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
+| 08 | 规划中 | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
+| 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
+| 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
+| 11 | 规划中 | 企业端、运营端、票据生命周期与渠道扩展 | draft-spypc、draft-business、draft-store、draft-yiliantong、draft-command | 从页面完成信托与贴现；验证出票、承兑、收票、背书和沂链通模拟渠道的状态流转 |
+| 12 | 规划中 | 部署、集中日志、监控、压测和恢复演练 | 全部已交付服务及运维组件 | 在演示服务器走完全流程，按业务单号追到异常；验证日志留存、备份恢复和版本回滚，记录分场景压测结果 |
+
+**范围说明**：第 06–09 阶段继续在本机使用演示身份和模拟机构。第 10 阶段的身份与权限验收是对外开放的前提。AI 审批助手作为后续独立扩展，不计入下文的 15 个目标服务。
+
 ## 第一步 · 本机环境启动
 
 在 D:\code\interview-all\01-supply-chain-bill 打开 PowerShell。使用本机 JDK 17、Maven 3.9、MySQL、Redis 和 Nacos。脚本优先读取 JDK17_HOME，其次使用 D:\soft\Java\jdk-17.0.3.1 或 JAVA_HOME。旧版 mysql-demo.ps1 和 prepare-locks.ps1 仅供历史隔离实验，正常开发不要执行。
 
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
-| MySQL | 127.0.0.1:3306 / draft_store | draft-store |
+| MySQL | 127.0.0.1:3306 / draft_store、draft_business | 库存端、业务端 |
 | Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
 | Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 两个服务 |
 
 1. 使用本机已配置的 MySQL 和 Redis。若 Nacos 未启动，在独立窗口执行 `$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'` 和 `& D:\soft\nacos\bin\startup.cmd -m standalone`。保留鉴权。
-2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。两端均启用 nacos，库存端还启用 mysql、redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
-3. 已有三张表时跳过初始化。全新环境需先创建空库 draft_store，依次导入 draft-store/src/main/resources 下的 schema.sql、locks.sql 和 data.sql。应用不会自动建表或覆盖本机数据。需有三表查询、库存状态和版本更新、锁记录插入和释放、流水插入权限。
+2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。两端均启用 nacos 和 mysql，库存端还启用 redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
+3. 已有三张表时跳过基础表初始化，另按第五步准备信托表。全新环境需先创建空库 draft_store，依次导入 draft-store/src/main/resources 下的 schema.sql、locks.sql 和 data.sql。应用不会自动建表或覆盖本机数据。需有三表查询、库存状态和版本更新、锁记录插入和释放、流水插入权限。
 4. 窗口 A 执行 `.\demo.ps1 build`，再执行 `.\demo.ps1 store`。等待 StoreApplication 完成启动。
 5. 窗口 B 执行 `.\demo.ps1 business`。窗口 C 执行 `.\demo.ps1 check`，检查依赖下文五条样例数据和开启的查询开关。Ctrl+C 停止项目进程。
 
@@ -53,7 +76,7 @@ QueryPolicy 使用 getConfigAndSignListener 获取初值和订阅更新，回调
 
 ## 第三步 · MySQL、MyBatis 与票据归属
 
-TicketController 根据演示用户映射身份 → Dubbo Inventory.status 传递两个归属编号和票号 → InventoryService 调用 InventoryMapper → MyBatis 用参数绑定查询 draft_store.bill_inventory → 无匹配统一返回 404。业务服务无须连接库存库。后续信托申请由 draft_business 管理，当前只创建库存库。
+TicketController 根据演示用户映射身份 → Dubbo Inventory.status 传递两个归属编号和票号 → InventoryService 调用 InventoryMapper → MyBatis 用参数绑定查询 draft_store.bill_inventory → 无匹配统一返回 404。业务服务无须连接库存库。信托申请由 draft_business 管理。
 
 | 演示用户 | 租户 | 企业 | DEMO001 | DEMO003 | DEMO004 |
 |---|---:|---:|---|---|---|
@@ -61,7 +84,7 @@ TicketController 根据演示用户映射身份 → Dubbo Inventory.status 传�
 | bob | 2 | 101 | LOCKED | AVAILABLE | 404 |
 | carol | 1 | 102 | 404 | 404 | AVAILABLE |
 
-练习：对照 alice 和 bob 找出缺少 tenant_id 的后果，再对照 alice 和 carol 检查 enterprise_id。联合唯一索引只保证同一归属下票号唯一，隔离仍依赖完整查询条件。version 为后续并发更新预留。当前 X-Demo-User 可由调用方任意切换，未知用户返回 403。此处只验证查询范围，正式鉴权需从可信登录上下文派生身份并保护 RPC 入口。
+练习：对照 alice 和 bob 找出缺少 tenant_id 的后果，再对照 alice 和 carol 检查 enterprise_id。联合唯一索引只保证同一归属下票号唯一，隔离仍依赖完整查询条件。第四步使用 version 实现乐观锁。当前 X-Demo-User 可由调用方任意切换，未知用户返回 403。此处只验证查询范围，正式鉴权需从可信登录上下文派生身份并保护 RPC 入口。
 
 ## 第四步 · 同一张票只能由一笔申请占用
 
@@ -83,7 +106,7 @@ Invoke-RestMethod $url
 Invoke-RestMethod "$url/release" -Method Post -ContentType application/json -Body $payload
 ```
 
-申请编号为同一租户、企业下唯一的 1～64 位大写字母、数字、下划线或短横线。成功占用后绑定票号与用途。同一编号重放返回当前申请状态，释放后再重放不会重新扣票。不同票或用途复用已绑定编号返回 409 KEY_CONFLICT。未持有该票的申请不能释放。409 OCCUPIED 不产生申请记录。503 BUSY 或 STORE_UNAVAILABLE 时保留原编号核对结果，超时不代表失败。release 用于已确认的失败或取消；乱序通知、审批和自动补偿尚未接入。
+申请编号为同一租户、企业下唯一的 1～64 位大写字母、数字、下划线或短横线。成功占用后绑定票号与用途。同一编号重放返回当前申请状态，释放后再重放不会重新扣票。不同票或用途复用已绑定编号返回 409 KEY_CONFLICT。未持有该票的申请不能释放。409 OCCUPIED 不产生申请记录。503 BUSY 或 STORE_UNAVAILABLE 时保留原编号核对结果，超时不代表失败。release 用于已确认的失败或取消；本节单票接口不负责审批和自动补偿。第五步的批量申请另有定时补偿。
 
 ### 4C Redis 如何区分服务
 
@@ -95,7 +118,7 @@ Invoke-RestMethod "$url/release" -Method Post -ContentType application/json -Bod
 | draft:business:order:1:101:TX001 | 预留，业务订单缓存 |
 | draft:sys:session:1:U001 | 预留，登录会话 |
 
-信托和贴现必须使用同一实例、同一逻辑库和同一个库存键，不能各自独立加锁。库存锁只在事务期间存在，业务占用以 MySQL 记录为准。用 `redis-cli -n 0 --scan --pattern "draft:inventory:*"` 查看瞬时锁，空结果正常。不要清空共享逻辑库。
+第四步单票接口中的信托和贴现必须使用同一实例、同一逻辑库和同一个库存键，不能各自独立加锁。库存锁只在事务期间存在，业务占用以 MySQL 记录为准。用 `redis-cli -n 0 --scan --pattern "draft:inventory:*"` 查看瞬时锁，空结果正常。不要清空共享逻辑库。
 1. [Reservations](draft-store/src/main/java/demo/store/Reservations.java) 使用租户、企业、票号拼锁键。两种业务共用一个键，最多等待 600ms，取得锁后才开启事务，完成提交或回滚后释放。未开启 Redis 时直接进入事务。
 2. [ReservationMapper](draft-store/src/main/java/demo/store/ReservationMapper.java) 用原状态和 version 做条件更新，成功才修改占用记录并追加流水。数据库事务将三步绑定；失败时全部回滚。库存锁在数据库中持续存在，Redis 锁仅协调短时间的请求。
 3. 按 request_id 查申请和流水，按 trace_id 关联两端日志。inventory_version 每次真实变更递增。预置的 DEMO002 只有锁定状态，没有可供释放的申请，实验请用 DEMO001。
@@ -108,58 +131,108 @@ SELECT request_id, event_type, inventory_version, trace_id FROM inventory_flow
  ORDER BY inventory_version DESC LIMIT 4;
 ```
 
+## 第五步 · 信托转入批量申请（0.4.0）
+
+本机 3306 已执行 [结构脚本](database/05-trust.sql) 和 [一次性样例](database/05-fixtures.sql)。新环境先建第三、四步的表，再依次执行上述脚本。不要重复插入样例。业务端读写 draft_business.trust_apply、trust_detail，库存端在 draft_store 读 inventory_terms、读写 trust_batch 及原库存三表。两端均使用 .env 的 MYSQL_*，本地共享开发凭据，部署时应拆分数据库用户。
+
+### 5A 自己提交一笔
+
+按第一步启动两个服务。PowerShell 7 运行 `.\check-trust.ps1` 可完成提交、跨企业校验、占用冲突、过期、质押、撤回和重放实验。脚本会留下测试单据与流水，成功结束后恢复票据可用。若改过 HTTP 端口请加 -Port。只用 trust-demo（租户 901，企业 90101），禁止对外开放。
+
+```powershell
+$base='http://127.0.0.1:8081/api/trust/transfers'
+$headers=@{'X-Demo-User'='trust-demo'}
+$data=@{
+  requestId=[guid]::NewGuid().ToString('N').ToUpperInvariant()
+  trustee='Demo Trustee'
+  businessDate=(Get-Date -Format yyyy-MM-dd)
+  tickets=@('DEMO501','DEMO502')
+} | ConvertTo-Json
+$app=Invoke-RestMethod $base -Method Post -Headers $headers -ContentType application/json -Body $data
+$app | ConvertTo-Json -Depth 4
+$url="$base/$($app.applyNo)"
+Invoke-RestMethod $url -Headers $headers
+# 仅在状态进入 PENDING_APPROVAL 后撤回
+Invoke-RestMethod "$url/withdraw" -Method Post -Headers $headers
+```
+
+- DEMO501 和 DEMO502 合计 200000.50 元。DEMO503 可用于冲突组合，DEMO504 已到期，DEMO505 已质押。原五张教学票未补录到期和质押信息，因此批量申请会返回 INCOMPLETE。
+- 业务日期使用上海时区，当天或未来且严格早于每张票的到期日。只接受整票，金额从库存读取。每单 1～20 张是本次演示限制，受托方暂用名称，尚未对接企业主数据、合同、资金账户、审批引擎或票交所。
+- requestId 在租户和企业内唯一，允许 1～48 位大写字母、数字、下划线和短横线。同一请求换序重放返回原申请；改内容复用编号返回 409。确认失败后另用新编号申请。
+
+### 5B 两个数据库如何保持一致
+
+1. [业务端](draft-business/src/main/java/demo/business/TrustApplications.java) 用本地事务保存 LOCKING 主单和逐票明细，提交后才发起一次 Dubbo 批量调用。
+2. [库存端](draft-store/src/main/java/demo/store/TrustInventoryService.java) 按申请号记录批次，按票号排序并用 SELECT FOR UPDATE 锁定行。校验整批后在同一事务中更新状态、版本、占用记录、流水和批次结果。单票和批量都由同一库存行及版本约束。批量操作不再叠加多把 Redis 锁。
+3. 全批成功后业务端保存逐票金额及总额，转 PENDING_APPROVAL；明确拒绝则为 FAILED，reason 标出首个失败票。撤回从 RELEASING 进入 WITHDRAWN。旧请求重放不会重新占票。
+4. 跨库采用最终一致性。未确认的调用返回 HTTP 202，可按申请号查询。定时任务每 15 秒扫描超过 15 秒的中间态，每轮最多 10 单，用相同申请号重试。结果未知时不要改编号重提。长期异常要查日志，当前没有自动告警或人工处置台。
+
+```sql
+SELECT a.apply_no,a.status,a.total_amount,a.reason,d.ticket_no,d.amount
+FROM draft_business.trust_apply a JOIN draft_business.trust_detail d ON d.apply_no=a.apply_no
+WHERE a.tenant_id=901 AND a.enterprise_id=90101
+ORDER BY a.created_at DESC,d.ticket_no LIMIT 20;
+```
+
+可用 applyNo 搜索两个服务日志，再按 traceId 还原单次调用。批量占用的 request_id 形如 XT:申请号:票号，旧单票接口无法直接释放。后续票交所逐票回执与申请时整批占用分阶段处理。
+
 ## 1. 技术架构和选型
 
 | 范围 | 决策与进度 |
 |---|---|
-| 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块。小版本为本次复现选择 |
+| 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 正式身份认证与租户授权 → 审批与外部模拟。Activiti 版本与 Boot 兼容性需先验证 |
-| 候选组件 | Redis、Redisson、消息队列、XXL-JOB、Vue 3、Docker Compose。按业务需求选择，暂未引入 |
+| 后续接入 | 阶段 06 先验证 Activiti 与 Spring Boot 的兼容性，再接入审批；后续顺序见阶段总览 |
+| 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
 
-按架构截图整理 15 个服务及一个共享模块。当前仅实现前 3 行的查询切片。
+目标架构包含 15 个服务及一个共享模块。下表标注首次接入阶段；模块已接入仅表示已有可运行功能。模拟票交所和模拟银行是联调环境，未计入微服务数量。
 
-| 模块 | 职责 |
-|---|---|
-| draft-common | 公共接口 Inventory，作为依赖引入 |
-| draft-store | 票据台账、持有和库存，MyBatis 查询本机 MySQL |
-| draft-business | 票据业务编排，当前提供 HTTP 查询并消费 Dubbo 接口 |
-| draft-gateway | 入口鉴权、路由、对外 API |
-| draft-spypc | 企业端 BFF，聚合页面所需数据 |
-| draft-cust | 企业建档、账号和管理员变更 |
-| draft-command | 指令创建、下发、回执关联 |
-| draft-workflow | 审批流程和事件监听 |
-| draft-sys | 租户、菜单、权限、公告和日志 |
-| draft-limit | 额度维护、校验及扣减 |
-| draft-shcpe | 票交所报文转换及解析 |
-| draft-thirdparty | 银行及清算机构适配 |
-| draft-yiliantong | 沂链通渠道适配 |
-| draft-doc | 合同、附件、证书和档案 |
-| draft-tools | 编号、签章等通用能力 |
-| draft-batch | 定时查询及补偿 |
+| 模块 | 首次接入 | 职责 |
+|---|---|---|
+| draft-common | 01 | Inventory、TrustInventory 两个 Dubbo 接口，作为依赖引入 |
+| draft-store | 01 | 票据归属和库存查询、单票及批量占用、释放、流水和批次幂等 |
+| draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；后续承接贴现与服务费 |
+| draft-gateway | 10 | 入口鉴权、路由、对外 API |
+| draft-spypc | 10 | 企业端 BFF，聚合页面所需数据 |
+| draft-cust | 10 | 企业建档、账号和管理员变更 |
+| draft-command | 07 | 指令创建、下发、回执关联 |
+| draft-workflow | 06 | 审批流程和事件监听 |
+| draft-sys | 10 | 租户、菜单、权限、公告和日志 |
+| draft-limit | 08 | 额度维护、校验及扣减 |
+| draft-shcpe | 07 | 票交所报文转换及解析 |
+| draft-thirdparty | 08 | 银行及清算机构适配 |
+| draft-yiliantong | 11 | 沂链通渠道适配 |
+| draft-doc | 08 | 合同、附件、证书和档案 |
+| draft-tools | 08 | 编号、签章等通用能力 |
+| draft-batch | 08 | 定时查询及补偿，阶段 08 计划迁移现有补偿任务 |
 
 ## 3. 调用架构与运维
 
-默认调用路径：浏览器 → HTTP 8081 → TicketController → Inventory 接口 → Dubbo 20880 → InventoryService。每次合法查询一次 RPC，超时 2 秒，关闭自动重试。Dubbo 通过 Nacos 发现库存实例。
+当前由 draft-business 在 8081 接收 HTTP 请求，通过 Nacos 发现 draft-store（默认 Dubbo 端口 20880）。两条路径均关闭 Dubbo 自动重试。
+
+- 单票查询和占用经 TicketController → Inventory → InventoryService，超时 2 秒。
+- 信托批量申请经 TrustController → TrustInventory → TrustInventoryService，超时 5 秒。业务端和库存端分别提交本地事务；结果未知由业务端定时任务重试。
 
 目标结构（箭头代表建议依赖，具体以接口设计为准）：
 
 ```mermaid
 flowchart LR
-  UI[企业端] --> G[Gateway] --> PC[BFF] --> B[Business]
-  G --> SYS[Sys]
-  B --> S[Store]
-  B --> C[Cust]
-  B --> L[Limit]
-  B --> W[Workflow]
-  B --> D[Doc / Tools]
-  B --> CMD[Command]
-  CMD --> X[Shcpe] --> MOCK[模拟票交所]
-  CMD --> T[Thirdparty] --> BANK[模拟银行]
-  CMD --> Y[Yiliantong]
-  JOB[Batch] --> CMD
+  UI[企业端] --> G[draft-gateway] --> PC[draft-spypc] --> B[draft-business]
+  OPS[运营端] --> G
+  G --> SYS[draft-sys]
+  B --> S[draft-store]
+  B --> C[draft-cust]
+  B --> L[draft-limit]
+  B --> W[draft-workflow]
+  B --> D[draft-doc]
+  B --> TOOLS[draft-tools]
+  B --> CMD[draft-command]
+  CMD --> X[draft-shcpe] --> MOCK[模拟票交所]
+  CMD --> T[draft-thirdparty] --> BANK[模拟银行]
+  CMD --> Y[draft-yiliantong]
+  JOB[draft-batch] --> CMD
   JOB --> B
 ```
 
@@ -171,15 +244,15 @@ flowchart LR
 
 同事估计原平台总计约 600～700 张表，一般业务表 10 万行以上，部分日志表百万级。按服务垂直分库，未水平分表。上述数字缺少统计日期和保留周期，不作为本工程建表配额。
 
-| 计划库 | 首批表 | 关键约束 |
+| 业务库及进度 | 表 | 关键约束 |
 |---|---|---|
-| draft_store | bill_inventory、inventory_lock、inventory_flow | 租户内票据标识唯一，条件更新锁票，流水按事件去重 |
-| draft_business | trust_apply、trust_detail | 租户内业务单号唯一，单内逐票唯一 |
-| draft_command | command_record、command_result | 外部请求号关联回执，重复通知幂等 |
-| draft_workflow | approval_record | 保存操作人、审批意见和时间 |
-| draft_thirdparty | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
+| draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
+| draft_business（已建） | trust_apply、trust_detail | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
+| draft_command（规划） | command_record、command_result | 外部请求号关联回执，重复通知幂等 |
+| draft_workflow（规划） | approval_record | 保存操作人、审批意见和时间 |
+| draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 
-先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。
+先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。后续对接外部机构时，计划在事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。
 
 ## 5. 出票流程与首个业务闭环
 
@@ -194,7 +267,7 @@ flowchart LR
 7. 回执或主动查询驱动状态变化，重复通知不得重复记账。
 8. 更新台账、通知企业，保留状态流水。分别统计提交耗时和最终处理耗时。
 
-首个开发闭环选信托转入。批量选票 → 锁票 → 复核 → 逐票回执 → 主单汇总。验收时模拟两张票一成一退，成功票只出库一次，退回票恢复可用。审批打回释放锁，回执重放不重复出库，另一租户无法查询。
+信托转入分三阶段验收。阶段 05 已完成批量选票、锁票及撤回。阶段 06 接入复核，阶段 07 再处理逐票回执和主单汇总。验收时模拟两张票一成一退，成功票只出库一次，退回票恢复可用。审批打回释放锁，回执重放不重复出库，另一租户无法查询。
 
 ## 6. 线程池设计
 
@@ -216,14 +289,23 @@ flowchart LR
 
 记录 P95/P99、错误率、CPU、GC、连接池等待、线程队列、RPC 耗时及外部超时。注入慢响应、重复回调和进程重启后，核对锁票数量、库存流水、终态和未完成指令。
 
-## 8. 开发与学习顺序
+## 8. 阶段验收与学习入口
 
-1. 阅读 Inventory → InventoryService → TicketController，执行上面的四个接口检查。
-2. 切换 Nacos 模式，验证服务发现与动态配置，参见第二步。
-3. 复现 MySQL 台账和分租户查询。下一步验证并发锁票与事务回滚。
-4. 串联 Business、Store、Workflow、Command、Shcpe，完成信托转入和转出应答。
-5. 接入模拟银行及 Batch，完成贴现、额度查询、失败步骤续接、取消和服务费规则。
-6. 加入前端、容器部署、集中日志、负载测试和恢复演练。每阶段补充需求、设计、运行步骤及面试复盘。
+以文首的阶段总览为进度依据。前五步可按下表复验，测试脚本在项目根目录用 PowerShell 7 执行。
+
+| 阶段 | 复验入口 | 核对内容 |
+|---|---|---|
+| 01、03 | [demo.ps1](demo.ps1) 的 `check` 命令 | 11 项查询检查，包括票据状态、租户和企业范围、异常输入与日志关联 |
+| 02 | 第二步的服务发现和配置实验 | 控制台确认提供者地址，切换查询开关并恢复 |
+| 04 | [check-locks.ps1](check-locks.ps1) | 并发抢票、重复提交、释放及旧请求重放。会写入开发库 |
+| 05 | [check-trust.ps1](check-trust.ps1) | 批量金额、整批失败、重复提交、撤回和库存恢复。会保留测试单据及流水 |
+
+### 阶段 06 开发顺序
+
+1. 先验证 Activiti 与 JDK 17、Spring Boot 3 的兼容性，确定依赖版本和流程表初始化方式。
+2. 增加 draft-workflow，在 draft-common 定义流程启动、任务处理与结果通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
+3. 将阶段 05 的申请号作为流程关联键，验证重复启动、重复通知及撤回与审批并发。拒绝或打回时，业务端调用库存端释放原申请的占用。
+4. 验收待办、已办和审批历史。通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
 
 ## 9. 待核实事项
 
