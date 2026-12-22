@@ -137,7 +137,7 @@ SELECT request_id, event_type, inventory_version, trace_id FROM inventory_flow
 
 ### 5A 自己提交一笔
 
-按第一步启动两个服务。PowerShell 7 运行 `.\check-trust.ps1` 可完成提交、跨企业校验、占用冲突、过期、质押、撤回和重放实验。脚本会留下测试单据与流水，成功结束后恢复票据可用。若改过 HTTP 端口请加 -Port。只用 trust-demo（租户 901，企业 90101），禁止对外开放。
+按第一步启动库存、业务服务，并按 06D 启动工作流服务。PowerShell 7 运行 `.\check-trust.ps1` 可完成提交、跨企业校验、占用冲突、过期、质押、撤回和重放实验。脚本会留下测试单据与流水，成功结束后恢复票据可用。若改过 HTTP 端口请加 -Port。只用 trust-demo（租户 901，企业 90101），禁止对外开放。
 
 ```powershell
 $base='http://127.0.0.1:8081/api/trust/transfers'
@@ -157,7 +157,7 @@ Invoke-RestMethod "$url/withdraw" -Method Post -Headers $headers
 ```
 
 - DEMO501 和 DEMO502 合计 200000.50 元。DEMO503 可用于冲突组合，DEMO504 已到期，DEMO505 已质押。原五张教学票未补录到期和质押信息，因此批量申请会返回 INCOMPLETE。
-- 业务日期使用上海时区，当天或未来且严格早于每张票的到期日。只接受整票，金额从库存读取。每单 1～20 张是本次演示限制，受托方暂用名称，尚未对接企业主数据、合同、资金账户、审批引擎或票交所。
+- 业务日期使用上海时区，当天或未来且严格早于每张票的到期日。只接受整票，金额从库存读取。每单 1～20 张是本次演示限制，受托方暂用名称，尚未对接企业主数据、合同、资金账户或票交所。
 - requestId 在租户和企业内唯一，允许 1～48 位大写字母、数字、下划线和短横线。同一请求换序重放返回原申请；改内容复用编号返回 409。确认失败后另用新编号申请。
 
 ### 5A.1 提交前独立预校验
@@ -177,7 +177,7 @@ Invoke-RestMethod http://127.0.0.1:8081/api/trust/transfers/precheck -Method Pos
 
 1. 新请求通过 Dubbo 预校验后，[业务端](draft-business/src/main/java/demo/business/TrustApplications.java) 用本地事务保存 LOCKING 主单和逐票明细，提交后再调用 Dubbo 批量锁票。
 2. [库存端](draft-store/src/main/java/demo/store/TrustInventoryService.java) 按申请号记录批次，按票号排序并用 SELECT FOR UPDATE 锁定行。校验整批后在同一事务中更新状态、版本、占用记录、流水和批次结果。单票和批量都由同一库存行及版本约束。批量操作不再叠加多把 Redis 锁。
-3. 全批成功后业务端保存逐票金额及总额，转 PENDING_APPROVAL；明确拒绝则为 FAILED，reason 标出首个失败票。撤回从 RELEASING 进入 WITHDRAWN。旧请求重放不会重新占票。
+3. 全批成功后业务端保存逐票金额及总额，进入 STARTING_REVIEW，关联流程后转 PENDING_APPROVAL；明确拒绝则为 FAILED，reason 标出首个失败票。撤回从 RELEASING 进入 WITHDRAWN。旧请求重放不会重新占票。
 4. 跨库采用最终一致性。未确认的调用返回 HTTP 202，可按申请号查询。定时任务每 15 秒扫描超过 15 秒的中间态，每轮最多 10 单，用相同申请号重试。结果未知时不要改编号重提。长期异常要查日志，当前没有自动告警或人工处置台。
 
 ```sql
@@ -219,7 +219,36 @@ ORDER BY a.created_at DESC,d.ticket_no LIMIT 20;
 | GET /api/lab/reviews/{ref} | 查看待办或历史终点，不存在返回 404 |
 | POST /api/lab/reviews/{ref}/APPROVE、REJECT 或 RETURN | 分别进入通过、拒绝或打回终点，同一决定重放不新增历史，冲突决定返回 409 |
 
-ref 使用 1～48 位大写字母、数字、下划线或短横线。实验固定复核人 lab-reviewer，使用进程内同步，仅限单实例教学；RPC 接口仍在注册中心可见，限制在可信开发网络。未接入正式授权、真实申请、跨实例去重和结果通知。06D 再将申请号与流程实例关联。
+ref 使用 1～48 位大写字母、数字、下划线或短横线。实验固定复核人 lab-reviewer，使用进程内同步，仅限单实例教学；RPC 接口仍在注册中心可见，限制在可信开发网络。未接入正式授权、真实申请、跨实例去重和结果通知。06D 使用独立的 TrustReview 接口处理业务单。
+
+## 第六步 · 信托申请自动启动复核（06D）
+
+升级前停止旧版业务端。首次安装先完成 06B 初始化，再在本机 MySQL 执行一次 [关联表脚本](database/06d-trust-review.sql)。本次开发环境已经执行。脚本不追溯历史单据。重新构建后分别启动 `.\demo.ps1 store`、`.\demo.ps1 workflow` 和 `.\demo.ps1 business`。不需要开启实验 HTTP 接口。
+
+1. 执行第五步手工提交示例，暂不撤回。查看返回的 applyNo、instanceId、taskId 和 reviewer。复核人是演示账号 reviewer-901-90101，尚未接入人员目录。
+2. 在 Navicat 执行 [三库核对 SQL](database/06d-inspect.sql)。两票申请应有一条活动任务、两张占用票据。使用相同 requestId 和相同申请内容重放，关联编号应不变。
+3. 按第五步撤回，再查 SQL。活动任务和占用票数均应为零，流程历史保留 TRUST_WITHDRAWN。也可以运行 `.\check-trust.ps1` 自动提交、重放和撤回。
+
+```mermaid
+sequenceDiagram
+    participant B as draft-business
+    participant S as draft-store
+    participant W as draft-workflow
+    B->>S: 批量锁票
+    S-->>B: 返回逐票金额
+    B->>B: 保存金额及 STARTING_REVIEW
+    B->>W: TrustReview.start
+    W-->>B: 实例号、待办号、复核人
+    B->>B: 保存关联并转 PENDING_APPROVAL
+    B->>W: 撤回时先取消该实例
+    W-->>B: 确认取消
+    B->>S: 释放原批次
+    B->>B: 更新为 WITHDRAWN
+```
+
+[工作流服务](draft-workflow/src/main/java/demo/workflow/TrustReviewService.java) 使用 TRUST:租户:企业:申请号 作为业务键，按申请号获取同一 MySQL 实例上的命名锁，检查历史后创建或复用流程。服务端不持有库存事务。业务端用本地事务保护关联记录和状态更新。撤回保留原始任务编号供审计，不代表该任务仍活跃。
+
+故障实验：先启动库存端和业务端，在工作流服务离线时提交。HTTP 202 表示结果待确认，库存仍被占用。启动工作流服务后用原申请号查询，等待定时任务重试，勿更换 requestId。取消未确认时保持 RELEASING，不提前释放。持续失败时按 applyNo 和 traceId 排查。正式待办列表、复核决定以及结果回调尚未接入，实验接口不处理 TRUST 业务单。
 
 ## 1. 技术架构和选型
 
@@ -227,7 +256,7 @@ ref 使用 1～48 位大写字母、数字、下划线或短横线。实验固�
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 06 先验证 Activiti 与 Spring Boot 的兼容性，再接入审批；后续顺序见阶段总览 |
+| 后续接入 | 阶段 06E 开发待办、已办和审批轨迹；后续顺序见阶段总览 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -236,7 +265,7 @@ ref 使用 1～48 位大写字母、数字、下划线或短横线。实验固�
 
 | 模块 | 首次接入 | 职责 |
 |---|---|---|
-| draft-common | 01 | Inventory、TrustInventory、ReviewLab 三个 Dubbo 接口，作为依赖引入 |
+| draft-common | 01 | Inventory、TrustInventory、ReviewLab、TrustReview 四个 Dubbo 接口，作为依赖引入 |
 | draft-store | 01 | 票据归属和库存查询、单票及批量占用、释放、流水和批次幂等 |
 | draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；后续承接贴现与服务费 |
 | draft-gateway | 10 | 入口鉴权、路由、对外 API |
@@ -292,9 +321,9 @@ flowchart LR
 | 业务库及进度 | 表 | 关键约束 |
 |---|---|---|
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
-| draft_business（已建） | trust_apply、trust_detail | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
+| draft_business（已建） | trust_apply、trust_detail、trust_review_link | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
 | draft_command（规划） | command_record、command_result | 外部请求号关联回执，重复通知幂等 |
-| draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 测试流程与业务库独立，业务审批意见及关联表待接入 |
+| draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 测试流程与业务库独立，业务侧保存关联，审批意见待接入 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 
 先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。后续对接外部机构时，计划在事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。
@@ -354,7 +383,7 @@ flowchart LR
 后续接入顺序
 
 1. 06B 已通过本机 MySQL 建表、重启恢复及历史查询验证。引擎正式版本待评估。
-2. 06C 已接入 Dubbo 和 Nacos，验证实验流程启动、任务处理与历史查询。06D 再定义业务通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
+2. 06C 已接入 Dubbo 和 Nacos，验证实验流程启动、任务处理与历史查询。06D 已接入自动发起和撤回。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
 3. 将阶段 05 的申请号作为流程关联键，验证重复启动、重复通知及撤回与审批并发。拒绝或打回时，业务端调用库存端释放原申请的占用。
 4. 验收待办、已办和审批历史。通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
 

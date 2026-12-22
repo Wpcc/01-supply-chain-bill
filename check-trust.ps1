@@ -29,10 +29,12 @@ $no=$app.applyNo
 Write-Host "applyNo=$no"
 try {
     if ($app.status -ne 'PENDING_APPROVAL' -or $app.details.Count -ne 2 -or $app.totalAmount -ne 200000.50) {throw 'Wrong total or state'}
+    if(!$app.instanceId -or !$app.taskId -or $app.reviewer -ne "reviewer-901-90101"){throw "Missing workflow link"}
+    Write-Host "instanceId=$($app.instanceId) taskId=$($app.taskId)"
     Assert-Inventory DEMO501 LOCKED
     Assert-Inventory DEMO502 LOCKED
     $again=Invoke-TrustTest '' POST (New-TrustBody $key @('DEMO501','DEMO502')) 200
-    if($again.applyNo -ne $no){throw 'Duplicate order'}
+    if($again.applyNo -ne $no -or $again.instanceId -ne $app.instanceId -or $again.taskId -ne $app.taskId){throw 'Duplicate order'}
     $null=Invoke-TrustTest '' POST (New-TrustBody $key @('DEMO503')) 409
     $null=Invoke-TrustTest "/$no" GET $null 404 alice
     $null=Invoke-TrustTest "/$no/withdraw" POST $null 404 bob

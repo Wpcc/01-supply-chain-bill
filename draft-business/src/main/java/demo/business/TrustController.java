@@ -1,6 +1,7 @@
 package demo.business;
 
 import demo.api.TrustInventory;
+import demo.api.TrustReview;
 import demo.business.TrustApplications.*;
 import java.util.*;
 import org.apache.dubbo.config.annotation.DubboReference;
@@ -19,6 +20,9 @@ public class TrustController {
 
     @DubboReference(url="${inventory.url}", retries=0, timeout=5000, check=false)
     private TrustInventory inventory;
+
+    @DubboReference(retries=0, timeout=5000, check=false)
+    private TrustReview reviews;
 
     TrustController(TrustApplications forms) { this.forms = forms; }
 
@@ -93,20 +97,28 @@ public class TrustController {
 
     private ResponseEntity<Application> advance(Owner owner, Application app) {
         String trace = UUID.randomUUID().toString();
-        if ("LOCKING".equals(app.status()) || "RELEASING".equals(app.status())) {
-            try {
-                var reply = inventory.process(owner.tenant(),owner.enterprise(),app.applyNo(),
-                        app.businessDate().toString(),new ArrayList<>(app.tickets()),"RELEASING".equals(app.status()),trace);
-                forms.finish(app,reply);
-            } catch (RuntimeException e) {
-                log.error("traceId={} applyNo={} awaiting reconciliation",trace,app.applyNo(),e);
-                forms.defer(app);
+        try {
+            boolean release = "RELEASING".equals(app.status());
+            if (release && app.instanceId()!=null) {
+                reviews.cancel(owner.tenant(),owner.enterprise(),app.applyNo(),app.instanceId(),trace);
             }
+            if (release || "LOCKING".equals(app.status())) {
+                var reply = inventory.process(owner.tenant(),owner.enterprise(),app.applyNo(),
+                        app.businessDate().toString(),new ArrayList<>(app.tickets()),release,trace);
+                forms.finish(app,reply);
+                app = forms.get(owner,app.applyNo());
+            }
+            if ("STARTING_REVIEW".equals(app.status())) {
+                forms.attach(app,reviews.start(owner.tenant(),owner.enterprise(),app.applyNo(),trace));
+            }
+        } catch (RuntimeException e) {
+            log.error("traceId={} applyNo={} awaiting reconciliation",trace,app.applyNo(),e);
+            forms.defer(app);
         }
         var current = forms.get(owner,app.applyNo());
         log.info("traceId={} applyNo={} status={}",trace,current.applyNo(),current.status());
         int code = switch (current.status()) {
-            case "LOCKING","RELEASING" -> 202;
+            case "LOCKING","STARTING_REVIEW","RELEASING" -> 202;
             case "FAILED" -> 409;
             default -> 200;
         };

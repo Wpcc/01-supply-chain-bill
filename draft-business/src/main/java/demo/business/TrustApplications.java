@@ -14,7 +14,8 @@ class TrustApplications {
     record Item(String ticket, BigDecimal amount) {}
     record Form(String requestId, String trustee, LocalDate businessDate, List<String> tickets) {}
     record Application(String applyNo, String requestId, String trustee, LocalDate businessDate,
-                       String status, String reason, BigDecimal totalAmount, List<Item> details) {
+                       String status, String reason, BigDecimal totalAmount, List<Item> details,
+                       String instanceId, String taskId, String reviewer) {
         List<String> tickets() { return details.stream().map(Item::ticket).toList(); }
     }
     record Pending(Owner owner, String no) {}
@@ -59,7 +60,9 @@ class TrustApplications {
     @Transactional(readOnly=true)
     public Application get(Owner owner, String no) {
         var rows = db.queryForList("""
-            SELECT * FROM trust_apply WHERE apply_no=? AND tenant_id=? AND enterprise_id=?
+            SELECT a.*,l.instance_id,l.task_id,l.reviewer FROM trust_apply a
+            LEFT JOIN trust_review_link l ON l.apply_no=a.apply_no
+            WHERE a.apply_no=? AND a.tenant_id=? AND a.enterprise_id=?
             """,no,owner.tenant(),owner.enterprise());
         if (rows.isEmpty()) throw new ResponseStatusException(NOT_FOUND);
         var row = rows.get(0);
@@ -67,7 +70,8 @@ class TrustApplications {
                 (rs,i) -> new Item(rs.getString(1),rs.getBigDecimal(2)),no);
         return new Application(no,(String)row.get("request_id"),(String)row.get("trustee"),
                 LocalDate.parse(row.get("business_date").toString()),(String)row.get("status"),
-                (String)row.get("reason"),(BigDecimal)row.get("total_amount"),details);
+                (String)row.get("reason"),(BigDecimal)row.get("total_amount"),details,
+                (String)row.get("instance_id"),(String)row.get("task_id"),(String)row.get("reviewer"));
     }
 
     @Transactional
@@ -91,7 +95,7 @@ class TrustApplications {
             BigDecimal total = app.tickets().stream().map(t -> new BigDecimal(reply.get(t)))
                     .reduce(BigDecimal.ZERO, BigDecimal::add);
             int updated = db.update("""
-                UPDATE trust_apply SET status='PENDING_APPROVAL',total_amount=?
+                UPDATE trust_apply SET status='STARTING_REVIEW',total_amount=?
                 WHERE apply_no=? AND status='LOCKING'
                 """,total,app.applyNo());
             if (updated == 1) {
@@ -106,10 +110,24 @@ class TrustApplications {
         } else throw new IllegalStateException("Unrecognized outcome");
     }
 
+    @Transactional
+    public void attach(Application app, Map<String,String> review) {
+        int changed = db.update("""
+            UPDATE trust_apply SET status='PENDING_APPROVAL'
+            WHERE apply_no=? AND status='STARTING_REVIEW'
+            """,app.applyNo());
+        if (changed == 1) {
+            db.update("""
+                INSERT INTO trust_review_link(apply_no,instance_id,task_id,reviewer)
+                VALUES(?,?,?,?)
+                """,app.applyNo(),review.get("instanceId"),review.get("taskId"),review.get("reviewer"));
+        }
+    }
+
     List<Pending> pending() {
         return db.query("""
             SELECT tenant_id,enterprise_id,apply_no FROM trust_apply
-            WHERE status IN ('LOCKING','RELEASING') AND updated_at < NOW() - INTERVAL 15 SECOND
+            WHERE status IN ('LOCKING','STARTING_REVIEW','RELEASING') AND updated_at < NOW() - INTERVAL 15 SECOND
             ORDER BY updated_at LIMIT 10
             """,(rs,i) -> new Pending(new Owner(rs.getLong(1),rs.getLong(2)),rs.getString(3)));
     }
