@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('build','store','business','check')]
+  [ValidateSet('build','store','business','check','workflow-check')]
   [string]$Task='build',
   [string]$Jdk=$env:JDK17_HOME,
   [switch]$Offline, [switch]$Nacos, [switch]$MySQL, [switch]$Redis
@@ -43,7 +43,7 @@ try {
     return
   } else {
     # Both services use local Nacos. Each service owns a MySQL database. Only store uses Redis.
-    $Nacos = $true
+    $Nacos = $Task -ne "workflow-check"
     $MySQL = $true
     if ($Task -eq "store") { $MySQL = $true; $Redis = $true }
     $profileArgs = @()
@@ -72,6 +72,14 @@ try {
           }
         }
       }
+    }
+    if ($Task -eq "workflow-check") {
+      if (!$env:MYSQL_USERNAME -or !$env:MYSQL_PASSWORD) {throw "Configure MYSQL_USERNAME and MYSQL_PASSWORD in .env"}
+      $opts=@("-gs","local-settings.xml","-Dmaven.repo.local=$HOME/.m2/repository","-ntp","-pl","draft-workflow","-Dtest=TrustMySqlIT")
+      if ($Offline) { $opts+="-o" }
+      & mvn.cmd @opts test
+      if ($LASTEXITCODE) { throw "Workflow verification failed" }
+      return
     }
     $profiles=@()
     if ($Redis) { $profiles += "redis" }

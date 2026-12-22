@@ -31,7 +31,7 @@
 
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
-| MySQL | 127.0.0.1:3306 / draft_store、draft_business | 库存端、业务端 |
+| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow | 库存端、业务端、审批集成测试 |
 | Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
 | Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 两个服务 |
 
@@ -189,6 +189,20 @@ ORDER BY a.created_at DESC,d.ticket_no LIMIT 20;
 
 可用 applyNo 搜索两个服务日志，再按 traceId 还原单次调用。批量占用的 request_id 形如 XT:申请号:票号，旧单票接口无法直接释放。后续票交所逐票回执与申请时整批占用分阶段处理。
 
+## 第六步 · Activiti 流程持久化（06B）
+
+本机 MySQL 3306 已完成一次验证。在项目根目录运行 `.\demo.ps1 workflow-check` 可追加一笔 LAB 测试记录。该命令复用 .env，仅连接 localhost 或 127.0.0.1 的 3306，不需启动 Dubbo、Nacos 或 Redis。普通 build 不执行此集成测试。首次运行需有建库、建表权限；仅空库允许自动建表，非空库关闭自动升级。
+
+[集成测试](draft-workflow/src/test/java/demo/workflow/TrustMySqlIT.java) 部署流程定义，以唯一 LAB 编号启动流程，关闭引擎并重新连接同一数据库，按流程实例和复核人找回任务并通过。只重启流程引擎，不重启 MySQL。未提交真实信托申请，未改变库存。
+
+| 本次观察时点 | ACT_RU_EXECUTION 执行记录 | ACT_RU_TASK 待办 | ACT_HI_TASKINST 历史任务 | 已结束的历史任务 |
+|---|---:|---:|---:|---:|
+| 等待复核 | 2 | 1 | 1 | 0 |
+| 引擎重启后 | 2 | 1 | 1 | 0 |
+| 审批通过后 | 0 | 0 | 1 | 1 |
+
+在 Navicat 执行 [只读查询](database/06-workflow-inspect.sql)，默认选最近一次 LAB 实验。ACT_RE_PROCDEF 记录流程定义与版本。ACT_HI_PROCINST 的 BUSINESS_KEY_ 对应申请关联号，PROC_INST_ID_ 用于串起执行、任务与历史节点。执行记录数不等于待办数。历史任务在办理前已有记录，END_TIME_ 为空；完成后通过 END_ACT_ID_ 核对 approved 终点。脚本执行完后运行时查询为空是正常结果。
+
 ## 1. 技术架构和选型
 
 | 范围 | 决策与进度 |
@@ -262,7 +276,7 @@ flowchart LR
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
 | draft_business（已建） | trust_apply、trust_detail | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
 | draft_command（规划） | command_record、command_result | 外部请求号关联回执，重复通知幂等 |
-| draft_workflow（规划） | approval_record | 保存操作人、审批意见和时间 |
+| draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 测试流程与业务库独立，业务审批意见及关联表待接入 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 
 先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。后续对接外部机构时，计划在事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。
@@ -321,8 +335,8 @@ flowchart LR
 
 后续接入顺序
 
-1. 验证本机 MySQL 流程库与建表脚本，确定生产依赖版本。
-2. 将 draft-workflow 接入 Dubbo 和 Nacos，在 draft-common 定义流程启动、任务处理与结果通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
+1. 06B 已通过本机 MySQL 建表、重启恢复及历史查询验证。引擎正式版本待评估。
+2. 06C 将 draft-workflow 接入 Dubbo 和 Nacos，在 draft-common 定义流程启动、任务处理与结果通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
 3. 将阶段 05 的申请号作为流程关联键，验证重复启动、重复通知及撤回与审批并发。拒绝或打回时，业务端调用库存端释放原申请的占用。
 4. 验收待办、已办和审批历史。通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
 
