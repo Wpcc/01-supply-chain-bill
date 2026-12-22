@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–05 · 阶段 06 审批工作流进行中。** 当前有 2 个可启动服务和 1 个共享模块。信托转入可提交、查询和撤回，成功提交后停在 `PENDING_APPROVAL`。审批通过、逐票回执和最终出库尚未实现。
+**当前版本 0.4.0 · 已完成阶段 01–05 · 阶段 06 审批工作流进行中。** 当前有 3 个可启动服务和 1 个共享模块。信托转入可提交、查询和撤回，成功提交后停在 `PENDING_APPROVAL`。审批通过、逐票回执和最终出库尚未实现。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -31,12 +31,12 @@
 
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
-| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow | 库存端、业务端、审批集成测试 |
+| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow | 库存端、业务端、工作流服务 |
 | Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
-| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 两个服务 |
+| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 三个服务 |
 
 1. 使用本机已配置的 MySQL 和 Redis。若 Nacos 未启动，在独立窗口执行 `$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'` 和 `& D:\soft\nacos\bin\startup.cmd -m standalone`。保留鉴权。
-2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。两端均启用 nacos 和 mysql，库存端还启用 redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
+2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。三端均启用 nacos 和 mysql，库存端还启用 redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
 3. 已有三张表时跳过基础表初始化，另按第五步准备信托表。全新环境需先创建空库 draft_store，依次导入 draft-store/src/main/resources 下的 schema.sql、locks.sql 和 data.sql。应用不会自动建表或覆盖本机数据。需有三表查询、库存状态和版本更新、锁记录插入和释放、流水插入权限。
 4. 窗口 A 执行 `.\demo.ps1 build`，再执行 `.\demo.ps1 store`。等待 StoreApplication 完成启动。
 5. 窗口 B 执行 `.\demo.ps1 business`。窗口 C 执行 `.\demo.ps1 check`，检查依赖下文五条样例数据和开启的查询开关。Ctrl+C 停止项目进程。
@@ -203,6 +203,24 @@ ORDER BY a.created_at DESC,d.ticket_no LIMIT 20;
 
 在 Navicat 执行 [只读查询](database/06-workflow-inspect.sql)，默认选最近一次 LAB 实验。ACT_RE_PROCDEF 记录流程定义与版本。ACT_HI_PROCINST 的 BUSINESS_KEY_ 对应申请关联号，PROC_INST_ID_ 用于串起执行、任务与历史节点。执行记录数不等于待办数。历史任务在办理前已有记录，END_TIME_ 为空；完成后通过 END_ACT_ID_ 核对 approved 终点。脚本执行完后运行时查询为空是正常结果。
 
+## 第六步 · 独立工作流服务（06C）
+
+前提是完成 06B 建表并启动本机 MySQL 和 Nacos。工作流进程不自动修改表结构。全工程构建后，在三个 PowerShell 7 窗口分别执行以下步骤。
+
+1. A 执行 `.\demo.ps1 workflow`。等待 WorkflowApplication 启动，查看 Nacos 的 DRAFT_DEMO 分组中是否有 demo.api.ReviewLab。默认 Dubbo 端口 20882，可在启动前指定 WORKFLOW_PORT。
+2. B 如果已有业务端运行，先停止它。在新终端设置 `$env:REVIEW_LAB_ENABLED='true'`，再执行 `.\demo.ps1 business`。只在本机实验时开启 HTTP 入口。该实验不调用库存服务。
+3. C 执行 [检查脚本](check-workflow.ps1) `.\check-workflow.ps1`。若 B 设置了 SERVER_PORT，检查时加 -Port 端口号。测试新建三笔 RPC-LAB 流程并保留历史。实验结束关闭 B 终端，正常启动时入口默认关闭。
+
+调用路径：[ReviewLabController](draft-business/src/main/java/demo/business/ReviewLabController.java) → [ReviewLab](draft-common/src/main/java/demo/api/ReviewLab.java) → [ReviewLabService](draft-workflow/src/main/java/demo/workflow/ReviewLabService.java) → Activiti → draft_workflow。Nacos 提供地址，Dubbo 直接调用，超时 5 秒、无自动重试。按响应头 X-Trace-Id 在 logs/draft-business.log 和 logs/draft-workflow.log 中查找调用。
+
+| HTTP 方法及路径 | 预期 |
+|---|---|
+| POST /api/lab/reviews/{ref}/START | 返回 PENDING、流程实例号和任务号，重复启动复用原实例 |
+| GET /api/lab/reviews/{ref} | 查看待办或历史终点，不存在返回 404 |
+| POST /api/lab/reviews/{ref}/APPROVE、REJECT 或 RETURN | 分别进入通过、拒绝或打回终点，同一决定重放不新增历史，冲突决定返回 409 |
+
+ref 使用 1～48 位大写字母、数字、下划线或短横线。实验固定复核人 lab-reviewer，使用进程内同步，仅限单实例教学；RPC 接口仍在注册中心可见，限制在可信开发网络。未接入正式授权、真实申请、跨实例去重和结果通知。06D 再将申请号与流程实例关联。
+
 ## 1. 技术架构和选型
 
 | 范围 | 决策与进度 |
@@ -218,7 +236,7 @@ ORDER BY a.created_at DESC,d.ticket_no LIMIT 20;
 
 | 模块 | 首次接入 | 职责 |
 |---|---|---|
-| draft-common | 01 | Inventory、TrustInventory 两个 Dubbo 接口，作为依赖引入 |
+| draft-common | 01 | Inventory、TrustInventory、ReviewLab 三个 Dubbo 接口，作为依赖引入 |
 | draft-store | 01 | 票据归属和库存查询、单票及批量占用、释放、流水和批次幂等 |
 | draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；后续承接贴现与服务费 |
 | draft-gateway | 10 | 入口鉴权、路由、对外 API |
@@ -329,14 +347,14 @@ flowchart LR
 
 ### 阶段 06 开发顺序
 
-**06A 已通过引擎验证。** 新增 draft-workflow 模块，当前运行方式为测试，尚无独立服务进程。在 JDK 17 和 Spring Boot 3.5.16 测试上下文中手动注册 Activiti 7.1.0.M6 引擎，使用测试专用 H2，不读取本机业务库。该版本用于兼容性实验，正式运行版本仍需评估。
+**06A 已通过引擎验证。** 06A 先以独立测试验证引擎，06C 已增加服务进程。在 JDK 17 和 Spring Boot 3.5.16 测试上下文中手动注册 Activiti 7.1.0.M6 引擎，使用测试专用 H2，不读取本机业务库。该版本用于兼容性实验，正式运行版本仍需评估。
 
 运行 `.\demo.ps1 build`，查看 [流程定义](draft-workflow/src/main/resources/processes/trust.bpmn20.xml) 和 [自动测试](draft-workflow/src/test/java/demo/workflow/TrustProcessTest.java)。三条路径从复核任务经排他网关进入通过、拒绝或打回终点。非法动作保留待办，重复完成会被引擎拒绝。此处只验证引擎行为，业务接口的幂等处理和库存联动尚待实现。
 
 后续接入顺序
 
 1. 06B 已通过本机 MySQL 建表、重启恢复及历史查询验证。引擎正式版本待评估。
-2. 06C 将 draft-workflow 接入 Dubbo 和 Nacos，在 draft-common 定义流程启动、任务处理与结果通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
+2. 06C 已接入 Dubbo 和 Nacos，验证实验流程启动、任务处理与历史查询。06D 再定义业务通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
 3. 将阶段 05 的申请号作为流程关联键，验证重复启动、重复通知及撤回与审批并发。拒绝或打回时，业务端调用库存端释放原申请的占用。
 4. 验收待办、已办和审批历史。通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
 

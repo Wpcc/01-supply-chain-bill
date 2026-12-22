@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('build','store','business','check','workflow-check')]
+  [ValidateSet('build','store','business','check','workflow','workflow-check')]
   [string]$Task='build',
   [string]$Jdk=$env:JDK17_HOME,
   [switch]$Offline, [switch]$Nacos, [switch]$MySQL, [switch]$Redis
@@ -42,7 +42,7 @@ try {
     } finally {$client.Dispose()}
     return
   } else {
-    # Both services use local Nacos. Each service owns a MySQL database. Only store uses Redis.
+    # All services use local Nacos. Each service owns a MySQL database. Only store uses Redis.
     $Nacos = $Task -ne "workflow-check"
     $MySQL = $true
     if ($Task -eq "store") { $MySQL = $true; $Redis = $true }

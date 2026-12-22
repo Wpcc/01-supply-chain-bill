@@ -3,6 +3,10 @@
   <parent><groupId>demo.draft</groupId><artifactId>draft-platform</artifactId><version>0.4.0</version></parent>
   <artifactId>draft-workflow</artifactId>
   <dependencies>
+    <dependency><groupId>demo.draft</groupId><artifactId>draft-common</artifactId><version>${project.version}</version></dependency>
+    <dependency><groupId>org.apache.dubbo</groupId><artifactId>dubbo-spring-boot-starter</artifactId><version>${dubbo.version}</version></dependency>
+    <dependency><groupId>com.alibaba.nacos</groupId><artifactId>nacos-client</artifactId><version>${nacos.version}</version></dependency>
+    <dependency><groupId>org.springframework.boot</groupId><artifactId>spring-boot-starter</artifactId></dependency>
     <dependency><groupId>com.mysql</groupId><artifactId>mysql-connector-j</artifactId><scope>runtime</scope></dependency>
     <dependency><groupId>org.activiti</groupId><artifactId>activiti-engine</artifactId><version>7.1.0.M6</version></dependency>
     <dependency><groupId>com.h2database</groupId><artifactId>h2</artifactId><scope>test</scope></dependency>
@@ -13,4 +17,7 @@
       </exclusions>
     </dependency>
   </dependencies>
+  <build><plugins><plugin>
+    <groupId>org.springframework.boot</groupId><artifactId>spring-boot-maven-plugin</artifactId>
+  </plugin></plugins></build>
 </project>
