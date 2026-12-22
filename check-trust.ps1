@@ -31,6 +31,19 @@ try {
     if ($app.status -ne 'PENDING_APPROVAL' -or $app.details.Count -ne 2 -or $app.totalAmount -ne 200000.50) {throw 'Wrong total or state'}
     if(!$app.instanceId -or !$app.taskId -or $app.reviewer -ne "reviewer-901-90101"){throw "Missing workflow link"}
     Write-Host "instanceId=$($app.instanceId) taskId=$($app.taskId)"
+    $reviewer=@{'X-Demo-User'=$app.reviewer}
+    $taskUrl="$base/reviews/tasks/$($app.taskId)"
+    $todo=Invoke-RestMethod "$base/reviews/todo?page=1&size=100" -Headers $reviewer
+    if($todo.items.taskId -notcontains $app.taskId){throw 'Missing todo'}
+    $view=Invoke-RestMethod $taskUrl -Headers $reviewer
+    if($view.application.applyNo -ne $no -or $view.timeline.node -notcontains 'review' -or
+       $view.application.details.Count -ne 2){throw 'Wrong task detail'}
+    foreach($who in 'reviewer-1-101','trust-demo'){
+        $expected=if($who -eq 'trust-demo'){403}else{404}
+        $denied=Invoke-WebRequest $taskUrl -Headers @{'X-Demo-User'=$who} -SkipHttpErrorCheck
+        if($denied.StatusCode -ne $expected){throw 'Review access control failed'}
+    }
+    Write-Host 'PASS todo, details, timeline, reviewer scope'
     Assert-Inventory DEMO501 LOCKED
     Assert-Inventory DEMO502 LOCKED
     $again=Invoke-TrustTest '' POST (New-TrustBody $key @('DEMO501','DEMO502')) 200
@@ -55,3 +68,10 @@ if($final.status -ne 'WITHDRAWN'){throw 'Stale submit'}
 Assert-Inventory DEMO501 AVAILABLE
 Assert-Inventory DEMO502 AVAILABLE
 Write-Host 'PASS submission, total, replay, scope, withdrawal and release'
+foreach($box in 'todo','done'){
+    $list=Invoke-RestMethod "$base/reviews/$box" -Headers $reviewer
+    if($list.items.taskId -contains $app.taskId){throw "Withdrawal still in $box"}
+}
+$closed=Invoke-RestMethod $taskUrl -Headers $reviewer
+if($closed.timeline.node -notcontains 'withdrawn'){throw 'Missing withdrawal history'}
+Write-Host 'PASS withdrawn task excluded from both lists, history retained'

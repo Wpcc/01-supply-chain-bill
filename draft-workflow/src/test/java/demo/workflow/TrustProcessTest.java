@@ -30,12 +30,16 @@ class TrustProcessTest {
         engine.getRepositoryService().createDeployment()
                 .addClasspathResource("processes/trust.bpmn20.xml").deploy();
         var tasks = engine.getTaskService();
+        var inbox = new ReviewInboxService(engine);
         Map.of("APPROVE","approved","REJECT","rejected","RETURN","returned").forEach((action, end) -> {
             var run = engine.getRuntimeService().startProcessInstanceByKey("trustTransfer",
-                    "TEST-" + action, Map.of("reviewer","reviewer-1"));
+                    "TRUST:1:101:" + action, Map.of("reviewer","reviewer-1"));
             var task = tasks.createTaskQuery().processInstanceId(run.getId())
                     .taskAssignee("reviewer-1").singleResult();
             assertNotNull(task);
+            assertEquals(1, inbox.tasks(1,101,"reviewer-1",false,0,20,"test").size());
+            assertTrue(inbox.tasks(2,101,"reviewer-1",false,0,20,"test").isEmpty());
+            assertTrue(inbox.tasks(1,101,"other",false,0,20,"test").isEmpty());
             if ("APPROVE".equals(action)) {
                 assertThrows(ActivitiException.class, () ->
                         tasks.complete(task.getId(), Map.of("outcome","INVALID")));
@@ -44,6 +48,10 @@ class TrustProcessTest {
             tasks.complete(task.getId(), Map.of("outcome",action));
             assertThrows(ActivitiException.class, () -> tasks.complete(task.getId()));
             var history = engine.getHistoryService();
+            assertTrue(inbox.tasks(1,101,"reviewer-1",false,0,20,"test").isEmpty());
+            assertTrue(inbox.tasks(1,101,"reviewer-1",true,0,20,"test").stream()
+                    .anyMatch(row -> task.getId().equals(row.get("taskId")) && end.equals(row.get("outcome"))));
+            assertFalse(inbox.timeline(1,101,"reviewer-1",action,run.getId(),task.getId(),"test").isEmpty());
             assertEquals(1, history.createHistoricTaskInstanceQuery().taskId(task.getId()).finished().count());
             assertEquals(end, history.createHistoricProcessInstanceQuery()
                     .processInstanceId(run.getId()).finished().singleResult().getEndActivityId());

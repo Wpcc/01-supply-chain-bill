@@ -248,7 +248,37 @@ sequenceDiagram
 
 [工作流服务](draft-workflow/src/main/java/demo/workflow/TrustReviewService.java) 使用 TRUST:租户:企业:申请号 作为业务键，按申请号获取同一 MySQL 实例上的命名锁，检查历史后创建或复用流程。服务端不持有库存事务。业务端用本地事务保护关联记录和状态更新。撤回保留原始任务编号供审计，不代表该任务仍活跃。
 
-故障实验：先启动库存端和业务端，在工作流服务离线时提交。HTTP 202 表示结果待确认，库存仍被占用。启动工作流服务后用原申请号查询，等待定时任务重试，勿更换 requestId。取消未确认时保持 RELEASING，不提前释放。持续失败时按 applyNo 和 traceId 排查。正式待办列表、复核决定以及结果回调尚未接入，实验接口不处理 TRUST 业务单。
+故障实验：先启动库存端和业务端，在工作流服务离线时提交。HTTP 202 表示结果待确认，库存仍被占用。启动工作流服务后用原申请号查询，等待定时任务重试，勿更换 requestId。取消未确认时保持 RELEASING，不提前释放。持续失败时按 applyNo 和 traceId 排查。复核决定以及结果回调尚未接入，实验接口不处理 TRUST 业务单。
+
+## 第六步 · 复核人的待办、已办和轨迹（06E）
+
+本阶段提供只读 HTTP 接口。重新构建并按 06D 启动三个服务。经办人用 trust-demo 提交第五步的申请后，先不要撤回。复核人在另一个终端执行以下命令。
+
+```powershell
+$reviews = 'http://127.0.0.1:8081/api/reviews'
+$reviewer = @{'X-Demo-User'='reviewer-901-90101'}
+$todo = Invoke-RestMethod "$reviews/todo?page=1&size=20" -Headers $reviewer
+$todo.items | Format-Table
+if ($todo.items.Count) {
+    $task = $todo.items[0].taskId
+    $detail = Invoke-RestMethod "$reviews/tasks/$task" -Headers $reviewer
+    $detail.application.details | Format-Table
+    $detail.timeline | Format-Table
+}
+Invoke-RestMethod "$reviews/done?page=1&size=20" -Headers $reviewer
+```
+
+| GET 路径 | 查询规则 |
+|---|---|
+| /api/reviews/todo | 当前复核人的活动任务，按开始时间倒序 |
+| /api/reviews/done | 已正常结束且终点是 approved、rejected 或 returned 的任务，按完成时间倒序 |
+| /api/reviews/tasks/{taskId} | 关联申请、逐票明细和流程节点；撤回后仍可用原任务号查阅 |
+
+列表返回 items、page、size、hasMore，页码 1～10000，页大小 1～100。业务单号、实例号和任务号分别是 applyNo、instanceId、taskId。只匹配当前租户和企业的 TRUST 流程，排除 LAB 实验数据。撤回后任务从待办移除，不进入已办，轨迹追加 withdrawn。时间采用 UTC。
+
+[业务端](draft-business/src/main/java/demo/business/InboxController.java) 用演示身份确定查询范围，经 [Dubbo 接口](draft-common/src/main/java/demo/api/ReviewInbox.java) 调用[工作流端](draft-workflow/src/main/java/demo/workflow/ReviewInboxService.java)。详情同时校验业务库关联记录和引擎中的任务归属。经办人访问复核接口返回 403，其他企业复核人查询该任务返回 404。演示身份仍能由客户端切换，不提供生产身份认证。
+
+执行 `.\check-trust.ps1` 可自动验证待办、详情、越权拦截、撤回和轨迹，执行后不会保留该笔待办。已办三种终点通过 H2 引擎测试验证。业务审批操作留到 06F，当前本机已办列表可能为空。
 
 ## 1. 技术架构和选型
 
@@ -256,7 +286,7 @@ sequenceDiagram
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 06E 开发待办、已办和审批轨迹；后续顺序见阶段总览 |
+| 后续接入 | 阶段 06F 接入审批决定、结果回调及库存释放；后续顺序见阶段总览 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -265,7 +295,7 @@ sequenceDiagram
 
 | 模块 | 首次接入 | 职责 |
 |---|---|---|
-| draft-common | 01 | Inventory、TrustInventory、ReviewLab、TrustReview 四个 Dubbo 接口，作为依赖引入 |
+| draft-common | 01 | Inventory、TrustInventory、ReviewLab、TrustReview、ReviewInbox 五个 Dubbo 接口，作为依赖引入 |
 | draft-store | 01 | 票据归属和库存查询、单票及批量占用、释放、流水和批次幂等 |
 | draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；后续承接贴现与服务费 |
 | draft-gateway | 10 | 入口鉴权、路由、对外 API |
@@ -385,7 +415,7 @@ flowchart LR
 1. 06B 已通过本机 MySQL 建表、重启恢复及历史查询验证。引擎正式版本待评估。
 2. 06C 已接入 Dubbo 和 Nacos，验证实验流程启动、任务处理与历史查询。06D 已接入自动发起和撤回。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
 3. 将阶段 05 的申请号作为流程关联键，验证重复启动、重复通知及撤回与审批并发。拒绝或打回时，业务端调用库存端释放原申请的占用。
-4. 验收待办、已办和审批历史。通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
+4. 06E 提供待办、已办和审批历史查询。06F 审批通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
 
 ## 9. 待核实事项
 

@@ -124,6 +124,16 @@ class TrustApplications {
         }
     }
 
+    @Transactional(readOnly=true)
+    public Application byTask(Owner owner, String reviewer, String taskId) {
+        var ids = db.queryForList("""
+            SELECT a.apply_no FROM trust_apply a JOIN trust_review_link l ON a.apply_no=l.apply_no
+            WHERE a.tenant_id=? AND a.enterprise_id=? AND l.reviewer=? AND l.task_id=?
+            """,String.class,owner.tenant(),owner.enterprise(),reviewer,taskId);
+        if (ids.isEmpty()) throw new ResponseStatusException(NOT_FOUND);
+        return get(owner,ids.get(0));
+    }
+
     List<Pending> pending() {
         return db.query("""
             SELECT tenant_id,enterprise_id,apply_no FROM trust_apply
