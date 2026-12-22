@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–05 · 下一步为阶段 06 审批工作流。** 当前有 2 个可启动服务和 1 个共享模块。信托转入可提交、查询和撤回，成功提交后停在 `PENDING_APPROVAL`。审批通过、逐票回执和最终出库尚未实现。
+**当前版本 0.4.0 · 已完成阶段 01–05 · 阶段 06 审批工作流进行中。** 当前有 2 个可启动服务和 1 个共享模块。信托转入可提交、查询和撤回，成功提交后停在 `PENDING_APPROVAL`。审批通过、逐票回执和最终出库尚未实现。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -15,7 +15,7 @@
 | 03 | 已完成 | MySQL 分库基础、MyBatis 库存查询 | draft-store、draft-business | 同一票号按租户和企业隔离，越权查询不返回票据 |
 | 04 | 已完成 | 单票锁定、释放、幂等与并发控制 | draft-store、draft-common、draft-business | 信托与贴现抢同一张票只有一方成功，旧通知不能释放新占用，流水写入失败可回滚 |
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
-| 06 | 下一步 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复回调不重复执行 |
+| 06 | 进行中 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复回调不重复执行 |
 | 07 | 规划中 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
 | 08 | 规划中 | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
@@ -315,8 +315,14 @@ flowchart LR
 
 ### 阶段 06 开发顺序
 
-1. 先验证 Activiti 与 JDK 17、Spring Boot 3 的兼容性，确定依赖版本和流程表初始化方式。
-2. 增加 draft-workflow，在 draft-common 定义流程启动、任务处理与结果通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
+**06A 已通过引擎验证。** 新增 draft-workflow 模块，当前运行方式为测试，尚无独立服务进程。在 JDK 17 和 Spring Boot 3.5.16 测试上下文中手动注册 Activiti 7.1.0.M6 引擎，使用测试专用 H2，不读取本机业务库。该版本用于兼容性实验，正式运行版本仍需评估。
+
+运行 `.\demo.ps1 build`，查看 [流程定义](draft-workflow/src/main/resources/processes/trust.bpmn20.xml) 和 [自动测试](draft-workflow/src/test/java/demo/workflow/TrustProcessTest.java)。三条路径从复核任务经排他网关进入通过、拒绝或打回终点。非法动作保留待办，重复完成会被引擎拒绝。此处只验证引擎行为，业务接口的幂等处理和库存联动尚待实现。
+
+后续接入顺序
+
+1. 验证本机 MySQL 流程库与建表脚本，确定生产依赖版本。
+2. 将 draft-workflow 接入 Dubbo 和 Nacos，在 draft-common 定义流程启动、任务处理与结果通知契约。审批服务管理流程实例和轨迹，业务单状态仍由 draft-business 维护。
 3. 将阶段 05 的申请号作为流程关联键，验证重复启动、重复通知及撤回与审批并发。拒绝或打回时，业务端调用库存端释放原申请的占用。
 4. 验收待办、已办和审批历史。通过后只进入待发指令状态，阶段 07 再对接模拟票交所。
 

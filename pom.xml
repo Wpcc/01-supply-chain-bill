@@ -19,5 +19,6 @@
     <module>draft-common</module>
     <module>draft-store</module>
     <module>draft-business</module>
+    <module>draft-workflow</module>
   </modules>
 </project>
