@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('build','store','business','check','workflow','workflow-check')]
+  [ValidateSet('build','store','business','check','workflow','command','workflow-check')]
   [string]$Task='build',
   [string]$Jdk=$env:JDK17_HOME,
   [switch]$Offline, [switch]$Nacos, [switch]$MySQL, [switch]$Redis

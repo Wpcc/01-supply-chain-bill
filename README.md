@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 下一步为阶段 07 模拟票交所。** 当前有 3 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。通过后保留锁票，逐票回执和最终出库留到阶段 07。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 4 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。通过后保留锁票，逐票回执和最终出库留到阶段 07。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -16,7 +16,7 @@
 | 04 | 已完成 | 单票锁定、释放、幂等与并发控制 | draft-store、draft-common、draft-business | 信托与贴现抢同一张票只有一方成功，旧通知不能释放新占用，流水写入失败可回滚 |
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
 | 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
-| 07 | 规划中 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
+| 07 | 进行中 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
 | 08 | 规划中 | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
 | 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
@@ -31,9 +31,9 @@
 
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
-| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow | 库存端、业务端、工作流服务 |
+| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow、draft_command | 四个服务各自使用独立库 |
 | Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
-| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 三个服务 |
+| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 四个服务 |
 
 1. 使用本机已配置的 MySQL 和 Redis。若 Nacos 未启动，在独立窗口执行 `$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'` 和 `& D:\soft\nacos\bin\startup.cmd -m standalone`。保留鉴权。
 2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。三端均启用 nacos 和 mysql，库存端还启用 redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
@@ -326,6 +326,25 @@ $run = Read-Host '输入本轮 12 位 run'
 
 日志位于 `logs/06G-<run>/`。先用 applyNo 查同一申请的全部尝试，再用 traceId 串联一次调用中的业务、工作流、库存日志。补偿会生成新的 traceId，SQL 中的 release_trace 对应实际写入释放流水的那一次。若测试中途失败，先按申请号查状态。PENDING_APPROVAL 可撤回，DECIDING 应恢复三个服务等待补偿，确认库存可用后再重跑。
 
+## 第七步 · 独立指令服务与只读联调（07A）
+
+业务端负责申请状态，指令端负责逐票指令及回执。两端只通过 Dubbo 交换数据。申请号 applyNo 关联整批票据，commandNo 标识一张票的一次业务指令，receiptNo 标识模拟渠道的回执。07A 只查指令，不生成指令或改变锁票状态。
+
+1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，执行此 SQL，再运行 `.\demo.ps1 build -Offline`。
+2. 确认本机 Nacos 已启动。分别在两个 PowerShell 7 窗口运行 `.\demo.ps1 command` 和 `.\demo.ps1 business`。完整申请流程还需要 store、workflow。指令端复用 .env 的 NACOS_*、MYSQL_*，无需 Redis。
+3. 在 Nacos 的 DRAFT_DEMO 分组查看 demo.api.TrustCommands。默认端口 20883，可在启动前设置 COMMAND_PORT。该服务只暴露 Dubbo 接口，HTTP 仍走业务端。
+4. 使用 06F 留下的 trust-demo 待发申请，在第三个窗口执行以下命令。不要再次运行准备样例的脚本。
+
+```powershell
+$no = Read-Host '输入 06F 审批通过的 applyNo'
+.\check-command.ps1 -ApplyNo $no
+Invoke-RestMethod "http://127.0.0.1:8081/api/trust/transfers/$no/commands" -Headers @{'X-Demo-User'='trust-demo'}
+```
+
+预期返回 200、PENDING_COMMAND、空 items 及 traceId。用相同 traceId 在业务和指令日志中核对本次调用。其他企业查询返回 404，未知演示用户返回 403。指令服务离线时返回 503 COMMAND_UNAVAILABLE，避免把查询失败误判成尚未生成指令。
+
+后续按 07B 逐票生成指令、07C 模拟渠道与报文、07D 回执去重、07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
+
 ## 1. 技术架构和选型
 
 | 范围 | 决策与进度 |
@@ -360,10 +379,13 @@ $run = Read-Host '输入本轮 12 位 run'
 
 ## 3. 调用架构与运维
 
-当前由 draft-business 在 8081 接收 HTTP 请求，通过 Nacos 发现 draft-store（默认 Dubbo 端口 20880）。两条路径均关闭 Dubbo 自动重试。
+当前由 draft-business 在 8081 接收 HTTP 请求，通过 Nacos 发现 draft-store（20880）、draft-workflow（20882）和 draft-command（20883）。下列调用均关闭 Dubbo 自动重试。
 
 - 单票查询和占用经 TicketController → Inventory → InventoryService，超时 2 秒。
 - 信托批量申请经 TrustController → TrustInventory → TrustInventoryService，超时 5 秒。业务端和库存端分别提交本地事务；结果未知由业务端定时任务重试。
+
+- 审批经 TrustReview 和 ReviewInbox 调用工作流服务，超时 5 秒。
+- 逐票指令查询经 CommandController → TrustCommands → TrustCommandService，超时 5 秒。
 
 目标结构（箭头代表建议依赖，具体以接口设计为准）：
 
@@ -386,7 +408,7 @@ flowchart LR
   JOB --> B
 ```
 
-当前日志写入 logs/draft-business.log 和 logs/draft-store.log。按天和 20 MB 滚动，每服务归档最多 30 天、1 GB，容量先到会缩短保留期。当前 traceId 由业务端生成并显式传给库存服务。
+四个服务分别写入 logs/draft-business.log、logs/draft-store.log、logs/draft-workflow.log、logs/draft-command.log。按天和 20 MB 滚动，每服务归档最多 30 天、1 GB，容量先到会缩短保留期。当前 traceId 由业务端生成并显式传给相应的下游服务。
 
 上线前需完成鉴权、租户隔离、TLS、端口隔离、受支持的 JDK 17 安全补丁升级、备份恢复演练及容器日志卷挂载。RPC、数据库和管理端仅限内网。计划用 Alloy、Loki、Grafana 集中查日志，关联业务单号、指令号、traceId。独立保留审批审计及库存流水。禁止记录凭据、合同正文和完整银行账号。当前无鉴权，禁止直接暴露到公网。
 
@@ -398,7 +420,7 @@ flowchart LR
 |---|---|---|
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
 | draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
-| draft_command（规划） | command_record、command_result | 外部请求号关联回执，重复通知幂等 |
+| draft_command（07A 已建） | command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 
