@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–05 · 阶段 06 审批工作流进行中。** 当前有 3 个可启动服务和 1 个共享模块。信托转入可提交、查询和撤回，成功提交后停在 `PENDING_APPROVAL`。审批通过、逐票回执和最终出库尚未实现。
+**当前版本 0.4.0 · 已完成阶段 01–05 · 阶段 06 审批工作流进行中。** 当前有 3 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。通过后保留锁票，逐票回执和最终出库留到阶段 07。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -248,7 +248,7 @@ sequenceDiagram
 
 [工作流服务](draft-workflow/src/main/java/demo/workflow/TrustReviewService.java) 使用 TRUST:租户:企业:申请号 作为业务键，按申请号获取同一 MySQL 实例上的命名锁，检查历史后创建或复用流程。服务端不持有库存事务。业务端用本地事务保护关联记录和状态更新。撤回保留原始任务编号供审计，不代表该任务仍活跃。
 
-故障实验：先启动库存端和业务端，在工作流服务离线时提交。HTTP 202 表示结果待确认，库存仍被占用。启动工作流服务后用原申请号查询，等待定时任务重试，勿更换 requestId。取消未确认时保持 RELEASING，不提前释放。持续失败时按 applyNo 和 traceId 排查。复核决定以及结果回调尚未接入，实验接口不处理 TRUST 业务单。
+故障实验：先启动库存端和业务端，在工作流服务离线时提交。HTTP 202 表示结果待确认，库存仍被占用。启动工作流服务后用原申请号查询，等待定时任务重试，勿更换 requestId。取消未确认时保持 RELEASING，不提前释放。持续失败时按 applyNo 和 traceId 排查。复核决定走 06F 接口，实验接口不处理 TRUST 业务单。
 
 ## 第六步 · 复核人的待办、已办和轨迹（06E）
 
@@ -278,7 +278,30 @@ Invoke-RestMethod "$reviews/done?page=1&size=20" -Headers $reviewer
 
 [业务端](draft-business/src/main/java/demo/business/InboxController.java) 用演示身份确定查询范围，经 [Dubbo 接口](draft-common/src/main/java/demo/api/ReviewInbox.java) 调用[工作流端](draft-workflow/src/main/java/demo/workflow/ReviewInboxService.java)。详情同时校验业务库关联记录和引擎中的任务归属。经办人访问复核接口返回 403，其他企业复核人查询该任务返回 404。演示身份仍能由客户端切换，不提供生产身份认证。
 
-执行 `.\check-trust.ps1` 可自动验证待办、详情、越权拦截、撤回和轨迹，执行后不会保留该笔待办。已办三种终点通过 H2 引擎测试验证。业务审批操作留到 06F，当前本机已办列表可能为空。
+执行 `.\check-trust.ps1` 可自动验证待办、详情、越权拦截、撤回和轨迹，执行后不会保留该笔待办。已办三种终点通过 H2 引擎测试验证。
+
+## 第六步 · 信托审批决定与库存处理（06F）
+
+升级时先停旧服务，在本机 MySQL 执行 [审批意见表](database/06f-trust-decision.sql)，再用 `.\demo.ps1 build -Offline` 构建并按 06D 启动三个服务。本机已建表。用 06E 的复核人查询待办，按申请号确认任务，避免误选列表第一条。
+
+```powershell
+$task = Read-Host '输入本次申请返回的 taskId'
+$body = @{action='RETURN'; opinion='请补充受托方资料'} | ConvertTo-Json
+Invoke-RestMethod "$reviews/tasks/$task/decision" -Method Post -Headers $reviewer -ContentType 'application/json; charset=utf-8' -Body $body
+Invoke-RestMethod "$reviews/tasks/$task" -Headers $reviewer
+```
+
+| action | 引擎终点 | 申请状态 | 库存 |
+|---|---|---|---|
+| APPROVE | approved | PENDING_COMMAND | 保持锁定，等待阶段 07 |
+| REJECT | rejected | REJECTED | 释放原申请全部票据 |
+| RETURN | returned | RETURNED | 释放原申请全部票据，补正后使用新 requestId 重新申请 |
+
+业务端先在一个本地事务内将 PENDING_APPROVAL 改为 DECIDING 并写入意见。撤回也要求原状态为 PENDING_APPROVAL，因此两者只能有一个成功。意见必填，最多 500 个 UTF-16 代码单元。相同决定和去除首尾空白后相同的意见可重放，改动任一项返回 409。演示身份只适用于本机。
+
+工作流端用申请号串行处理，核对业务键、实例、任务和复核人，完成任务后通过 Dubbo 同步返回终点。业务端按终点处理库存并更新主单。没有独立异步回调。超时返回 202 时，用申请号查询，后台每 15 秒扫描超时单据。如果引擎已完成，重试核对历史终点，库存释放沿用原申请号去重。已办记录可能短暂领先于业务状态，可通过 applyNo 和每次尝试的 traceId 排查。
+
+默认运行 `.\check-trust.ps1` 验证撤回、拒绝、退回、重放和权限，结束后 DEMO501、502 恢复可用。若要为阶段 07 准备待发申请，新环境一次性执行 [专用样例](database/06f-command-fixtures.sql)，然后运行一次 `.\check-trust.ps1 -PrepareCommand`。该模式会额外锁定 DEMO506、507，请勿重复执行。
 
 ## 1. 技术架构和选型
 
@@ -286,7 +309,7 @@ Invoke-RestMethod "$reviews/done?page=1&size=20" -Headers $reviewer
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 06F 接入审批决定、结果回调及库存释放；后续顺序见阶段总览 |
+| 后续接入 | 阶段 06G 验证并发竞争和故障恢复，阶段 07 接入模拟票交所 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -351,9 +374,9 @@ flowchart LR
 | 业务库及进度 | 表 | 关键约束 |
 |---|---|---|
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
-| draft_business（已建） | trust_apply、trust_detail、trust_review_link | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
+| draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
 | draft_command（规划） | command_record、command_result | 外部请求号关联回执，重复通知幂等 |
-| draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 测试流程与业务库独立，业务侧保存关联，审批意见待接入 |
+| draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 
 先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。后续对接外部机构时，计划在事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。

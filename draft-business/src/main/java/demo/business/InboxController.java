@@ -18,7 +18,26 @@ public class InboxController {
     private ReviewInbox inbox;
     private final TrustApplications forms;
 
-    InboxController(TrustApplications forms) { this.forms = forms; }
+    private final TrustController transfers;
+
+    InboxController(TrustApplications forms, TrustController transfers) {
+        this.forms = forms;
+        this.transfers = transfers;
+    }
+
+    record Decision(String action, String opinion) {}
+
+    @PostMapping("/tasks/{taskId}/decision")
+    ResponseEntity<?> decide(@RequestHeader("X-Demo-User") String user, @PathVariable String taskId,
+                             @RequestBody Decision input) {
+        Owner owner = scope(user);
+        if (!taskId.matches("[0-9]{1,64}") || input.action()==null
+                || !Set.of("APPROVE","REJECT","RETURN").contains(input.action())
+                || input.opinion()==null || input.opinion().isBlank() || input.opinion().length()>500)
+            throw new ResponseStatusException(BAD_REQUEST);
+        var app = forms.decide(owner,user,taskId,input.action(),input.opinion().strip());
+        return transfers.advance(owner,app);
+    }
 
     private Owner scope(String user) {
         return switch (user) {

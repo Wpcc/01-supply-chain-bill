@@ -95,9 +95,29 @@ public class TrustController {
         return advance(owner,forms.withdraw(owner,no));
     }
 
-    private ResponseEntity<Application> advance(Owner owner, Application app) {
+    private void completeReview(Owner owner, Application app, String trace) {
+        String end = reviews.decide(owner.tenant(),owner.enterprise(),app.applyNo(),app.instanceId(),
+                app.taskId(),app.reviewer(),app.action(),trace);
+        String status = switch (app.action()) {
+            case "APPROVE" -> "PENDING_COMMAND";
+            case "REJECT" -> "REJECTED";
+            case "RETURN" -> "RETURNED";
+            default -> throw new IllegalStateException("Invalid decision");
+        };
+        if (!("PENDING_COMMAND".equals(status) ? "approved" : status.toLowerCase(Locale.ROOT)).equals(end))
+            throw new IllegalStateException("Unexpected review outcome");
+        if (!"PENDING_COMMAND".equals(status)) {
+            var reply = inventory.process(owner.tenant(),owner.enterprise(),app.applyNo(),
+                    app.businessDate().toString(),new ArrayList<>(app.tickets()),true,trace);
+            if (!"RELEASED".equals(reply.get("result"))) throw new IllegalStateException("Release pending");
+        }
+        forms.reviewed(app,status);
+    }
+
+    ResponseEntity<Application> advance(Owner owner, Application app) {
         String trace = UUID.randomUUID().toString();
         try {
+            if ("DECIDING".equals(app.status())) completeReview(owner,app,trace);
             boolean release = "RELEASING".equals(app.status());
             if (release && app.instanceId()!=null) {
                 reviews.cancel(owner.tenant(),owner.enterprise(),app.applyNo(),app.instanceId(),trace);
@@ -118,7 +138,7 @@ public class TrustController {
         var current = forms.get(owner,app.applyNo());
         log.info("traceId={} applyNo={} status={}",trace,current.applyNo(),current.status());
         int code = switch (current.status()) {
-            case "LOCKING","STARTING_REVIEW","RELEASING" -> 202;
+            case "LOCKING","STARTING_REVIEW","RELEASING","DECIDING" -> 202;
             case "FAILED" -> 409;
             default -> 200;
         };

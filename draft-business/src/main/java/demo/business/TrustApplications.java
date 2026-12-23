@@ -15,7 +15,7 @@ class TrustApplications {
     record Form(String requestId, String trustee, LocalDate businessDate, List<String> tickets) {}
     record Application(String applyNo, String requestId, String trustee, LocalDate businessDate,
                        String status, String reason, BigDecimal totalAmount, List<Item> details,
-                       String instanceId, String taskId, String reviewer) {
+                       String instanceId, String taskId, String reviewer, String action, String opinion) {
         List<String> tickets() { return details.stream().map(Item::ticket).toList(); }
     }
     record Pending(Owner owner, String no) {}
@@ -60,8 +60,9 @@ class TrustApplications {
     @Transactional(readOnly=true)
     public Application get(Owner owner, String no) {
         var rows = db.queryForList("""
-            SELECT a.*,l.instance_id,l.task_id,l.reviewer FROM trust_apply a
+            SELECT a.*,l.instance_id,l.task_id,l.reviewer,d.action,d.opinion FROM trust_apply a
             LEFT JOIN trust_review_link l ON l.apply_no=a.apply_no
+            LEFT JOIN trust_decision d ON d.apply_no=a.apply_no
             WHERE a.apply_no=? AND a.tenant_id=? AND a.enterprise_id=?
             """,no,owner.tenant(),owner.enterprise());
         if (rows.isEmpty()) throw new ResponseStatusException(NOT_FOUND);
@@ -71,7 +72,8 @@ class TrustApplications {
         return new Application(no,(String)row.get("request_id"),(String)row.get("trustee"),
                 LocalDate.parse(row.get("business_date").toString()),(String)row.get("status"),
                 (String)row.get("reason"),(BigDecimal)row.get("total_amount"),details,
-                (String)row.get("instance_id"),(String)row.get("task_id"),(String)row.get("reviewer"));
+                (String)row.get("instance_id"),(String)row.get("task_id"),(String)row.get("reviewer"),
+                (String)row.get("action"),(String)row.get("opinion"));
     }
 
     @Transactional
@@ -134,10 +136,34 @@ class TrustApplications {
         return get(owner,ids.get(0));
     }
 
+    @Transactional
+    public Application decide(Owner owner, String reviewer, String taskId, String action, String opinion) {
+        int changed = db.update("""
+            UPDATE trust_apply a JOIN trust_review_link l ON a.apply_no=l.apply_no
+            SET a.status='DECIDING'
+            WHERE a.tenant_id=? AND a.enterprise_id=? AND l.reviewer=? AND l.task_id=?
+              AND a.status='PENDING_APPROVAL'
+            """,owner.tenant(),owner.enterprise(),reviewer,taskId);
+        var app = byTask(owner,reviewer,taskId);
+        if (changed == 1) {
+            db.update("INSERT INTO trust_decision(apply_no,action,opinion) VALUES(?,?,?)",
+                    app.applyNo(),action,opinion);
+            return get(owner,app.applyNo());
+        }
+        if (!action.equals(app.action()) || !opinion.equals(app.opinion()))
+            throw new ResponseStatusException(CONFLICT,"DECISION_CONFLICT");
+        return app;
+    }
+
+    void reviewed(Application app, String status) {
+        db.update("UPDATE trust_apply SET status=? WHERE apply_no=? AND status='DECIDING'",
+                status,app.applyNo());
+    }
+
     List<Pending> pending() {
         return db.query("""
             SELECT tenant_id,enterprise_id,apply_no FROM trust_apply
-            WHERE status IN ('LOCKING','STARTING_REVIEW','RELEASING') AND updated_at < NOW() - INTERVAL 15 SECOND
+            WHERE status IN ('LOCKING','STARTING_REVIEW','RELEASING','DECIDING') AND updated_at < NOW() - INTERVAL 15 SECOND
             ORDER BY updated_at LIMIT 10
             """,(rs,i) -> new Pending(new Owner(rs.getLong(1),rs.getLong(2)),rs.getString(3)));
     }

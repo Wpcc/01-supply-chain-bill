@@ -45,7 +45,14 @@ class TrustProcessTest {
                         tasks.complete(task.getId(), Map.of("outcome","INVALID")));
                 assertEquals(1, tasks.createTaskQuery().taskId(task.getId()).count());
             }
-            tasks.complete(task.getId(), Map.of("outcome",action));
+            var reviews = new TrustReviewService(engine);
+            String key = "TRUST:1:101:" + action;
+            assertThrows(IllegalStateException.class, () ->
+                    reviews.complete(key,run.getId(),task.getId(),"other",action));
+            for (int i=0;i<2;i++)
+                assertEquals(end,reviews.complete(key,run.getId(),task.getId(),"reviewer-1",action));
+            assertThrows(IllegalStateException.class, () -> reviews.complete(key,run.getId(),task.getId(),
+                    "reviewer-1","APPROVE".equals(action) ? "RETURN" : "APPROVE"));
             assertThrows(ActivitiException.class, () -> tasks.complete(task.getId()));
             var history = engine.getHistoryService();
             assertTrue(inbox.tasks(1,101,"reviewer-1",false,0,20,"test").isEmpty());

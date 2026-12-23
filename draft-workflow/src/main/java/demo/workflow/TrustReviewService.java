@@ -61,6 +61,37 @@ public class TrustReviewService implements TrustReview {
     }
 
     @Override
+    public String decide(long tenant, long enterprise, String no, String id, String taskId,
+                         String reviewer, String action, String trace) {
+        String key = key(tenant,enterprise,no);
+        if (!("reviewer-" + tenant + "-" + enterprise).equals(reviewer))
+            throw new IllegalArgumentException("Wrong reviewer");
+        String end = serialized(no, () -> complete(key,id,taskId,reviewer,action));
+        log.info("traceId={} applyNo={} taskId={} end={}",trace,no,taskId,end);
+        return end;
+    }
+
+    String complete(String key, String id, String taskId, String reviewer, String action) {
+        String expected = Map.of("APPROVE","approved","REJECT","rejected","RETURN","returned").get(action);
+        if (expected == null) throw new IllegalArgumentException("Invalid decision");
+        var history = engine.getHistoryService();
+        var process = history.createHistoricProcessInstanceQuery().processInstanceBusinessKey(key)
+                .processInstanceId(id).singleResult();
+        var task = history.createHistoricTaskInstanceQuery().taskId(taskId).processInstanceId(id).singleResult();
+        if (process == null || task == null || !reviewer.equals(task.getAssignee())
+                || !"review".equals(task.getTaskDefinitionKey()))
+            throw new IllegalStateException("Review mismatch");
+        if (process.getEndTime() == null) {
+            engine.getTaskService().complete(taskId,Map.of("outcome",action));
+            process = history.createHistoricProcessInstanceQuery().processInstanceId(id).singleResult();
+        }
+        // A timeout can hide a successful completion. Only accept the same terminal event.
+        if (process.getDeleteReason()!=null || !expected.equals(process.getEndActivityId()))
+            throw new IllegalStateException("Conflicting review outcome");
+        return expected;
+    }
+
+    @Override
     public void cancel(long tenant, long enterprise, String no, String id, String trace) {
         String key = key(tenant,enterprise,no);
         serialized(no, () -> {
