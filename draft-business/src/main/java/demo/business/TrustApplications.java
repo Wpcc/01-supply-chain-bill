@@ -160,10 +160,14 @@ class TrustApplications {
                 status,app.applyNo());
     }
 
+    void commandsReady(String no) {
+        db.update("UPDATE trust_apply SET status='COMMAND_READY' WHERE apply_no=? AND status='PENDING_COMMAND'",no);
+    }
+
     List<Pending> pending() {
         return db.query("""
             SELECT tenant_id,enterprise_id,apply_no FROM trust_apply
-            WHERE status IN ('LOCKING','STARTING_REVIEW','RELEASING','DECIDING') AND updated_at < NOW() - INTERVAL 15 SECOND
+            WHERE status IN ('LOCKING','STARTING_REVIEW','RELEASING','DECIDING','PENDING_COMMAND') AND updated_at < NOW() - INTERVAL 15 SECOND
             ORDER BY updated_at LIMIT 10
             """,(rs,i) -> new Pending(new Owner(rs.getLong(1),rs.getLong(2)),rs.getString(3)));
     }

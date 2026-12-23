@@ -2,6 +2,8 @@ package demo.command;
 
 import demo.api.TrustCommands;
 import java.util.*;
+import java.math.BigDecimal;
+import org.springframework.transaction.annotation.Transactional;
 import org.apache.dubbo.config.annotation.DubboService;
 import org.slf4j.*;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -13,19 +15,63 @@ public class TrustCommandService implements TrustCommands {
 
     public TrustCommandService(JdbcTemplate db) { this.db = db; }
 
-    @Override
-    public List<Map<String,String>> list(long tenant, long enterprise, String applyNo, String traceId) {
+    private void validate(long tenant, long enterprise, String applyNo, String traceId) {
         if (tenant <= 0 || enterprise <= 0 || !UUID.fromString(applyNo).toString().equals(applyNo)
                 || !UUID.fromString(traceId).toString().equals(traceId))
             throw new IllegalArgumentException("Invalid command query");
+    }
+
+    @Override
+    @Transactional
+    public List<Map<String,String>> prepare(long tenant, long enterprise, String applyNo,
+                                          Map<String,String> amounts, String traceId) {
+        validate(tenant,enterprise,applyNo,traceId);
+        if (amounts == null || amounts.isEmpty() || amounts.size()>20)
+            throw new IllegalArgumentException("Invalid command batch");
+        var tickets = new TreeMap<String,BigDecimal>();
+        amounts.forEach((ticket,value) -> {
+            if (ticket == null || !ticket.matches("DEMO[0-9]{3}") || value == null
+                    || !value.matches("[0-9]{1,18}[.][0-9]{2}") || new BigDecimal(value).signum()<=0)
+                throw new IllegalArgumentException("Invalid command item");
+            tickets.put(ticket,new BigDecimal(value));
+        });
+
+        // One application UUID owns one immutable set of tickets, even on concurrent retries.
+        db.update("""
+                INSERT INTO command_batch(apply_no,tenant_id,enterprise_id) VALUES(?,?,?)
+                ON DUPLICATE KEY UPDATE apply_no=apply_no
+                """,applyNo,tenant,enterprise);
+        var batch = db.queryForList("""
+                SELECT apply_no FROM command_batch WHERE apply_no=? AND tenant_id=? AND enterprise_id=? FOR UPDATE
+                """,String.class,applyNo,tenant,enterprise);
+        if (batch.isEmpty()) throw new IllegalStateException("Command owner mismatch");
+        var existing = list(tenant,enterprise,applyNo,traceId);
+        if (!existing.isEmpty()) {
+            if (existing.size()!=tickets.size() || existing.stream().anyMatch(row ->
+                    !new BigDecimal(row.get("amount")).equals(tickets.get(row.get("ticket")))))
+                throw new IllegalStateException("Command batch mismatch");
+            return existing;
+        }
+        db.batchUpdate("""
+                INSERT INTO command_record(command_no,tenant_id,enterprise_id,apply_no,ticket_no,amount,status)
+                VALUES(?,?,?,?,?,?,'READY')
+                """,tickets.entrySet().stream().map(e -> new Object[]{UUID.randomUUID().toString(),tenant,
+                        enterprise,applyNo,e.getKey(),e.getValue()}).toList());
+        return list(tenant,enterprise,applyNo,traceId);
+    }
+
+    @Override
+    public List<Map<String,String>> list(long tenant, long enterprise, String applyNo, String traceId) {
+        validate(tenant,enterprise,applyNo,traceId);
         List<Map<String,String>> rows = db.query("""
-                SELECT command_no, ticket_no, status FROM command_record
+                SELECT command_no, ticket_no, status, amount FROM command_record
                 WHERE tenant_id=? AND enterprise_id=? AND apply_no=? ORDER BY ticket_no
                 """, (rs,i) -> {
                     Map<String,String> row = new HashMap<>();
                     row.put("commandNo",rs.getString(1));
                     row.put("ticket",rs.getString(2));
                     row.put("status",rs.getString(3));
+                    row.put("amount",rs.getBigDecimal(4).toPlainString());
                     return row;
                 },tenant,enterprise,applyNo);
         log.info("traceId={} applyNo={} commands={}",traceId,applyNo,rows.size());

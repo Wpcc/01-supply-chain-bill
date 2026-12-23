@@ -84,7 +84,7 @@ function Invoke-Decision($action,$opinion,$expected,$who=$app.reviewer){
 }
 Invoke-Decision REJECT late 409
 $cases=@('REJECT REJECTED rejected','RETURN RETURNED returned')
-if($PrepareCommand){$cases+='APPROVE PENDING_COMMAND approved'}
+if($PrepareCommand){$cases+='APPROVE COMMAND_READY approved'}
 foreach($case in $cases){
     $action,$status,$end=$case.Split(' ')
     $approval=$action -eq 'APPROVE'

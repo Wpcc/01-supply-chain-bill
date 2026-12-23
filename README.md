@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 4 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。通过后保留锁票，逐票回执和最终出库留到阶段 07。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 4 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。模拟下发、回执和最终出库尚未接入。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -293,7 +293,7 @@ Invoke-RestMethod "$reviews/tasks/$task" -Headers $reviewer
 
 | action | 引擎终点 | 申请状态 | 库存 |
 |---|---|---|---|
-| APPROVE | approved | PENDING_COMMAND | 保持锁定，等待阶段 07 |
+| APPROVE | approved | PENDING_COMMAND → COMMAND_READY | 保持锁定，07B 生成逐票指令 |
 | REJECT | rejected | REJECTED | 释放原申请全部票据 |
 | RETURN | returned | RETURNED | 释放原申请全部票据，补正后使用新 requestId 重新申请 |
 
@@ -301,7 +301,7 @@ Invoke-RestMethod "$reviews/tasks/$task" -Headers $reviewer
 
 工作流端用申请号串行处理，核对业务键、实例、任务和复核人，完成任务后通过 Dubbo 同步返回终点。业务端按终点处理库存并更新主单。没有独立异步回调。超时返回 202 时，用申请号查询，后台每 15 秒扫描超时单据。如果引擎已完成，重试核对历史终点，库存释放沿用原申请号去重。已办记录可能短暂领先于业务状态，可通过 applyNo 和每次尝试的 traceId 排查。
 
-默认运行 `.\check-trust.ps1` 验证撤回、拒绝、退回、重放和权限，结束后 DEMO501、502 恢复可用。若要为阶段 07 准备待发申请，新环境一次性执行 [专用样例](database/06f-command-fixtures.sql)，然后运行一次 `.\check-trust.ps1 -PrepareCommand`。该模式会额外锁定 DEMO506、507，请勿重复执行。
+默认运行 `.\check-trust.ps1` 验证撤回、拒绝、退回、重放和权限，结束后 DEMO501、502 恢复可用。若要为阶段 07 准备待发申请，当前版本先完成 07A、07B 建表并启动四个服务。新环境一次性执行 [专用样例](database/06f-command-fixtures.sql)，然后运行一次 `.\check-trust.ps1 -PrepareCommand`。该模式会额外锁定 DEMO506、507，请勿重复执行。
 
 ## 第六步 · 并发和故障恢复验收（06G）
 
@@ -330,7 +330,7 @@ $run = Read-Host '输入本轮 12 位 run'
 
 业务端负责申请状态，指令端负责逐票指令及回执。两端只通过 Dubbo 交换数据。申请号 applyNo 关联整批票据，commandNo 标识一张票的一次业务指令，receiptNo 标识模拟渠道的回执。07A 只查指令，不生成指令或改变锁票状态。
 
-1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，执行此 SQL，再运行 `.\demo.ps1 build -Offline`。
+1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，依次执行此 SQL 和 [07B 升级脚本](database/07b-command.sql)，再运行 `.\demo.ps1 build -Offline`。
 2. 确认本机 Nacos 已启动。分别在两个 PowerShell 7 窗口运行 `.\demo.ps1 command` 和 `.\demo.ps1 business`。完整申请流程还需要 store、workflow。指令端复用 .env 的 NACOS_*、MYSQL_*，无需 Redis。
 3. 在 Nacos 的 DRAFT_DEMO 分组查看 demo.api.TrustCommands。默认端口 20883，可在启动前设置 COMMAND_PORT。该服务只暴露 Dubbo 接口，HTTP 仍走业务端。
 4. 使用 06F 留下的 trust-demo 待发申请，在第三个窗口执行以下命令。不要再次运行准备样例的脚本。
@@ -341,9 +341,20 @@ $no = Read-Host '输入 06F 审批通过的 applyNo'
 Invoke-RestMethod "http://127.0.0.1:8081/api/trust/transfers/$no/commands" -Headers @{'X-Demo-User'='trust-demo'}
 ```
 
-预期返回 200、PENDING_COMMAND、空 items 及 traceId。用相同 traceId 在业务和指令日志中核对本次调用。其他企业查询返回 404，未知演示用户返回 403。指令服务离线时返回 503 COMMAND_UNAVAILABLE，避免把查询失败误判成尚未生成指令。
+07A 旧版返回 200、PENDING_COMMAND 和空 items。当前脚本按 07B 验收 COMMAND_READY、逐票金额及稳定的指令编号。用相同 traceId 在业务和指令日志中核对本次调用。其他企业查询返回 404，未知演示用户返回 403。指令服务离线时返回 503 COMMAND_UNAVAILABLE，避免把查询失败误判成尚未生成指令。
 
-后续按 07B 逐票生成指令、07C 模拟渠道与报文、07D 回执去重、07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
+## 第七步 · 审批通过后自动生成逐票指令（07B）
+
+升级前停止旧版服务，先在 07A 的空指令库执行 [07B 升级脚本](database/07b-command.sql)，新增批次表和金额列。本机已执行。若自行写入过 07A 的指令表，升级前需单独核对并迁移历史金额和批次。执行 `.\demo.ps1 build -Offline` 后，在不同窗口分别用 `.\demo.ps1` 启动 store、workflow、command、business。
+
+1. 工作流确认 approved 后，业务端先提交 PENDING_COMMAND。新申请随即调用 TrustCommands.prepare。旧版未生成指令的已审批申请也能由定时任务接管。
+2. 指令端用申请 UUID 锁定 command_batch，在同一个本地事务内核对租户、企业和逐票金额，批量写入 READY 指令。任一条写入失败整批回滚。相同内容重放返回已有编号，改变归属、票号集合或金额会触发冲突。
+3. 业务端核对返回的票号、金额和编号后，条件更新至 COMMAND_READY。超时或指令服务离线时，审批接口可返回 202。后台每 15 秒扫描超时申请，恢复后自动补齐。持续冲突需按申请号查日志，当前没有自动告警。
+4. READY 仅表示已生成，尚未发送到渠道。库存继续锁定，command_result 此时应为空。
+
+**验收**  旧申请使用上节的 check-command.ps1。新环境可一次性执行 [单票样例](database/07b-fixture.sql) 后运行 `.\check-command-approval.ps1`，验证审批通过、重复提交同一决定和保留锁票。脚本使用固定请求号与当天业务日期，跨日请改用已生成的申请号查询。样例会保留 DEMO508 的待发指令。用 [三库核对 SQL](database/07b-audit.sql) 检查 DEMO506、507、508，每张已准备的样例票应各有一行 PASS。
+
+后续按 07C 模拟渠道与报文、07D 回执去重、07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
 
 ## 1. 技术架构和选型
 
@@ -385,6 +396,7 @@ Invoke-RestMethod "http://127.0.0.1:8081/api/trust/transfers/$no/commands" -Head
 - 信托批量申请经 TrustController → TrustInventory → TrustInventoryService，超时 5 秒。业务端和库存端分别提交本地事务；结果未知由业务端定时任务重试。
 
 - 审批经 TrustReview 和 ReviewInbox 调用工作流服务，超时 5 秒。
+- 指令生成经 TrustController → TrustCommands.prepare → TrustCommandService，超时 5 秒。
 - 逐票指令查询经 CommandController → TrustCommands → TrustCommandService，超时 5 秒。
 
 目标结构（箭头代表建议依赖，具体以接口设计为准）：
@@ -420,7 +432,7 @@ flowchart LR
 |---|---|---|
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
 | draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
-| draft_command（07A 已建） | command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
+| draft_command（07B 已建） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 

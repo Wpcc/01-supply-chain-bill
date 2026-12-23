@@ -2,6 +2,7 @@ package demo.business;
 
 import demo.api.TrustInventory;
 import demo.api.TrustReview;
+import demo.api.TrustCommands;
 import demo.business.TrustApplications.*;
 import java.util.*;
 import org.apache.dubbo.config.annotation.DubboReference;
@@ -23,6 +24,9 @@ public class TrustController {
 
     @DubboReference(retries=0, timeout=5000, check=false)
     private TrustReview reviews;
+
+    @DubboReference(retries=0, timeout=5000, check=false)
+    private TrustCommands commands;
 
     TrustController(TrustApplications forms) { this.forms = forms; }
 
@@ -114,10 +118,31 @@ public class TrustController {
         forms.reviewed(app,status);
     }
 
+    private void prepareCommands(Owner owner, Application app, String trace) {
+        if (!"APPROVE".equals(app.action())) throw new IllegalStateException("Missing approval");
+        Map<String,String> amounts = new HashMap<>();
+        for (var item : app.details()) amounts.put(item.ticket(),item.amount().toPlainString());
+        var rows = commands.prepare(owner.tenant(),owner.enterprise(),app.applyNo(),amounts,trace);
+        var ids = new HashSet<String>();
+        for (var row : rows) {
+            if (!row.get("amount").equals(amounts.remove(row.get("ticket")))
+                    || !ids.add(UUID.fromString(row.get("commandNo")).toString()))
+                throw new IllegalStateException("Invalid command response");
+        }
+        if (!amounts.isEmpty() || ids.isEmpty()) throw new IllegalStateException("Incomplete command batch");
+        forms.commandsReady(app.applyNo());
+    }
+
     ResponseEntity<Application> advance(Owner owner, Application app) {
         String trace = UUID.randomUUID().toString();
         try {
-            if ("DECIDING".equals(app.status())) completeReview(owner,app,trace);
+            if ("DECIDING".equals(app.status())) {
+                completeReview(owner,app,trace);
+                app = forms.get(owner,app.applyNo());
+            }
+            if ("PENDING_COMMAND".equals(app.status())) {
+                prepareCommands(owner,app,trace);
+            }
             boolean release = "RELEASING".equals(app.status());
             if (release && app.instanceId()!=null) {
                 reviews.cancel(owner.tenant(),owner.enterprise(),app.applyNo(),app.instanceId(),trace);
@@ -138,7 +163,7 @@ public class TrustController {
         var current = forms.get(owner,app.applyNo());
         log.info("traceId={} applyNo={} status={}",trace,current.applyNo(),current.status());
         int code = switch (current.status()) {
-            case "LOCKING","STARTING_REVIEW","RELEASING","DECIDING" -> 202;
+            case "LOCKING","STARTING_REVIEW","RELEASING","DECIDING","PENDING_COMMAND" -> 202;
             case "FAILED" -> 409;
             default -> 200;
         };
