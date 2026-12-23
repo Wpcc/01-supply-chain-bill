@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–05 · 阶段 06 审批工作流进行中。** 当前有 3 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。通过后保留锁票，逐票回执和最终出库留到阶段 07。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 下一步为阶段 07 模拟票交所。** 当前有 3 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。通过后保留锁票，逐票回执和最终出库留到阶段 07。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -15,7 +15,7 @@
 | 03 | 已完成 | MySQL 分库基础、MyBatis 库存查询 | draft-store、draft-business | 同一票号按租户和企业隔离，越权查询不返回票据 |
 | 04 | 已完成 | 单票锁定、释放、幂等与并发控制 | draft-store、draft-common、draft-business | 信托与贴现抢同一张票只有一方成功，旧通知不能释放新占用，流水写入失败可回滚 |
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
-| 06 | 进行中 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复回调不重复执行 |
+| 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
 | 07 | 规划中 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
 | 08 | 规划中 | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
@@ -303,13 +303,36 @@ Invoke-RestMethod "$reviews/tasks/$task" -Headers $reviewer
 
 默认运行 `.\check-trust.ps1` 验证撤回、拒绝、退回、重放和权限，结束后 DEMO501、502 恢复可用。若要为阶段 07 准备待发申请，新环境一次性执行 [专用样例](database/06f-command-fixtures.sql)，然后运行一次 `.\check-trust.ps1 -PrepareCommand`。该模式会额外锁定 DEMO506、507，请勿重复执行。
 
+## 第六步 · 并发和故障恢复验收（06G）
+
+先完成 06F 建表和构建。使用本机 MySQL、Redis 和 Nacos，停止其他演示业务、库存和工作流进程。请在专用开发库执行，确保没有待补偿的其他订单，DEMO501、502 均可用。注册组隔离不会隔离数据库。脚本使用 Windows PowerShell 7 子进程，启动端口 18096、20896、20897，只中断自己启动的服务。结束后保留五张测试申请、审批历史和日志。
+
+```powershell
+pwsh -NoProfile -File .\check-recovery.ps1
+# 用第一行输出的 run 值核验本轮日志
+$run = Read-Host '输入本轮 12 位 run'
+.\check-traces.ps1 -Run $run
+```
+
+| 场景 | 验收条件 |
+|---|---|
+| 拒绝与撤回并发 | 一个 200、一个 409，终态与获胜请求相符 |
+| 拒绝与退回并发 | 一个 200、一个 409，只有一个决定 |
+| 两次相同拒绝 | 两个 200，允许重复 RPC，每张票只释放一次 |
+| 工作流离线后拒绝 | 202，DECIDING，票据保持占用，恢复后自动完成审批和释放 |
+| 库存离线后拒绝 | 202，流程已结束，业务仍为 DECIDING，恢复后自动释放 |
+
+恢复阶段只轮询 GET，最多等待约 120 秒。另在 MySQL 同一会话执行 `SET @run='本轮编号';` 后运行 [三库核对 SQL](database/06g-audit.sql)。应看到五个不同场景且全部 PASS。每单两张票各有一条锁定和一条释放流水，没有遗留活动任务。
+
+日志位于 `logs/06G-<run>/`。先用 applyNo 查同一申请的全部尝试，再用 traceId 串联一次调用中的业务、工作流、库存日志。补偿会生成新的 traceId，SQL 中的 release_trace 对应实际写入释放流水的那一次。若测试中途失败，先按申请号查状态。PENDING_APPROVAL 可撤回，DECIDING 应恢复三个服务等待补偿，确认库存可用后再重跑。
+
 ## 1. 技术架构和选型
 
 | 范围 | 决策与进度 |
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 06G 验证并发竞争和故障恢复，阶段 07 接入模拟票交所 |
+| 后续接入 | 阶段 07 接入模拟票交所，验证逐票回执和主单汇总 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
