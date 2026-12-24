@@ -21,10 +21,18 @@ foreach($item in $app.items){
         Write-Host "PASS offline $id UNKNOWN"
         continue
     }
+    if($item.status -eq 'UNKNOWN'){
+        for($try=0;$try -lt 90;$try++){
+            $current=(Invoke-RestMethod $url -Headers $owner).items | Where-Object commandNo -eq $id
+            if($current.status -eq 'ACCEPTED'){break}
+            if($current.recovery -eq 'MANUAL'){throw "Review required for $id"}
+            Start-Sleep 2
+        }
+    }
     $reply=Invoke-DispatchCheck $id trust-demo 200
     $ack=$reply.item.acceptanceNo
     if(!$ack -or $reply.item.status -ne 'ACCEPTED' -or $reply.item.commandNo -ne $id){throw 'Missing acceptance'}
-    if($item.status -ne 'ACCEPTED'){
+    if($item.status -eq 'READY'){
         foreach($service in 'business','command','shcpe','mock'){
             if(!(Select-String -SimpleMatch $reply.traceId "$PSScriptRoot/logs/draft-$service.log" -Quiet)){
                 throw "Trace missing in $service"

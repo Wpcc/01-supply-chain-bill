@@ -69,7 +69,12 @@ public class TrustCommandService implements TrustCommands {
     public Map<String,String> dispatch(long tenant, long enterprise, String applyNo, String commandNo, String traceId) {
         validate(tenant,enterprise,applyNo,traceId);
         var row = find(tenant,enterprise,applyNo,commandNo,traceId);
-        if (row.isEmpty() || !Set.of("READY","UNKNOWN").contains(row.get("status"))) return row;
+        if (row.isEmpty() || !"READY".equals(row.get("status"))) return row;
+        // Persist intent before I/O. Only the recovery worker can resend an uncertain command.
+        if (db.update("""
+                UPDATE command_record SET status='UNKNOWN',next_check=TIMESTAMPADD(SECOND,10,NOW(3))
+                WHERE command_no=? AND status='READY'
+                """,commandNo)!=1) return find(tenant,enterprise,applyNo,commandNo,traceId);
         // No DB transaction across HTTP. Concurrent attempts use the same channel idempotency key.
         String acceptance;
         try {
@@ -78,11 +83,10 @@ public class TrustCommandService implements TrustCommands {
                 throw new IllegalStateException("Invalid acknowledgement");
         } catch (RuntimeException e) {
             log.warn("traceId={} applyNo={} commandNo={} exchange outcome unknown",traceId,applyNo,commandNo,e);
-            db.update("UPDATE command_record SET status='UNKNOWN' WHERE command_no=? AND status='READY'",commandNo);
             return find(tenant,enterprise,applyNo,commandNo,traceId);
         }
         db.update("""
-                UPDATE command_record SET status='ACCEPTED',acceptance_no=?
+                UPDATE command_record SET status='ACCEPTED',acceptance_no=?,next_check=TIMESTAMPADD(SECOND,30,NOW(3))
                 WHERE command_no=? AND status IN ('READY','UNKNOWN')
                 """,acceptance,commandNo);
         log.info("traceId={} applyNo={} commandNo={} acceptanceNo={}",traceId,applyNo,commandNo,acceptance);
@@ -98,7 +102,7 @@ public class TrustCommandService implements TrustCommands {
     public List<Map<String,String>> list(long tenant, long enterprise, String applyNo, String traceId) {
         validate(tenant,enterprise,applyNo,traceId);
         List<Map<String,String>> rows = db.query("""
-                SELECT c.command_no, ticket_no, status, amount, acceptance_no, r.receipt_no
+                SELECT c.command_no, ticket_no, status, amount, acceptance_no, r.receipt_no, c.check_attempts
                 FROM command_record c LEFT JOIN command_result r ON r.command_no=c.command_no
                 WHERE tenant_id=? AND enterprise_id=? AND apply_no=? ORDER BY ticket_no
                 """, (rs,i) -> {
@@ -109,6 +113,10 @@ public class TrustCommandService implements TrustCommands {
                     row.put("amount",rs.getBigDecimal(4).toPlainString());
                     if (rs.getString(5)!=null) row.put("acceptanceNo",rs.getString(5));
                     if (rs.getString(6)!=null) row.put("receiptNo",rs.getString(6));
+                    if (Set.of("ACCEPTED","UNKNOWN").contains(row.get("status"))) {
+                        row.put("checks",rs.getString(7));
+                        row.put("recovery",rs.getInt(7)>=6 ? "MANUAL" : "SCHEDULED");
+                    }
                     return row;
                 },tenant,enterprise,applyNo);
         log.info("traceId={} applyNo={} commands={}",traceId,applyNo,rows.size());

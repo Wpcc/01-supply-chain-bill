@@ -387,11 +387,11 @@ Invoke-RestMethod "$base/$id/dispatch" -Method Post -Headers $owner
 | 层级 | 调用与语义 |
 |---|---|
 | draft-business | 校验申请归属、审批通过和 COMMAND_READY。请求只带编号，票号和金额来自指令库 |
-| draft-command | 只发送 READY 或 UNKNOWN。已受理指令重放直接返回原记录，不重复扣票 |
+| draft-command | 只对 READY 发起首次发送。UNKNOWN 由定时任务先查证。已受理指令重放直接返回原记录，不重复扣票 |
 | draft-shcpe | 通过 Dubbo 暴露 demo.api.Exchange，默认 SHCPE_PORT 为 20884。把金额从元转为整数字符串形式的分，校验返回的请求号、状态和受理编号 |
 | draft-mock | POST /mock/v1/transfers，默认 MOCK_PORT 为 18090。按 requestId 即 commandNo 去重。相同内容返回 HTTP 202 和原 acceptanceNo，改票号或金额返回 409 |
 
-业务 HTTP 200 和 ACCEPTED 表示已收到受理确认。此时主单仍为 COMMAND_READY，库存保持锁定，command_result 没有终态回执。业务 HTTP 202 和 UNKNOWN 表示没有可靠确认。业务端与指令端之间调用失败时返回 503 DISPATCH_UNCONFIRMED，先查原指令。此阶段需手动用原编号重发。并发请求可能多次抵达模拟端，唯一键保证只有一条受理记录；确认写入后，晚到的失败不会覆盖 ACCEPTED。
+业务 HTTP 200 和 ACCEPTED 表示已收到受理确认。此时主单仍为 COMMAND_READY，库存保持锁定，command_result 没有终态回执。业务 HTTP 202 和 UNKNOWN 表示没有可靠确认。业务端与指令端之间调用失败时返回 503 DISPATCH_UNCONFIRMED，先查原指令。从 07F 起，UNKNOWN 会自动查证，重复点发送只查询已有状态。并发请求可能多次抵达模拟端，唯一键保证只有一条受理记录；确认写入后，晚到的失败不会覆盖 ACCEPTED。
 
 **联调验收**  执行 `.\check-exchange.ps1 -ApplyNo $no` 会下发该单全部指令，并验证跨租户拦截、日志、重放和改金额冲突。要验证离线场景，先对尚未受理的整单停 mock，执行同一脚本并加 `-ExpectOffline`，再启动 mock 去掉该参数重试。自定义端口时 mock、shcpe 的 MOCK_PORT 应相同，脚本传入 -MockPort 和 -Port。使用 [四库核对 SQL](database/07c-audit.sql) 检查金额、受理编号、库存锁和终态回执。07B 的 READY 检查仅适用于发送前。
 
@@ -417,7 +417,7 @@ $single = Read-Host '输入 DEMO508 所属申请号'
 
 指令端在同一事务中锁定指令，校验受理号、票号、金额，写入 command_result 并把 ACCEPTED 更新为 SUCCESS 或 FAILED。同一回执重放返回 200 DUPLICATE。内容或编号冲突返回 409，不覆盖终态。未确认受理返回 503，需先按 07C 恢复原指令。
 
-模拟端每 2 秒扫描最多 10 条到期记录，投递前将下次尝试时间顺延 10 秒。只有收到 HTTP 200、匹配的 receiptNo 和 RECORDED 或 DUPLICATE 才确认投递。重启后继续处理未确认记录。当前持续失败会一直重试，尚无死信或告警。用 receiptNo 查全部尝试，用 traceId 查某次投递的 mock、shcpe、command 日志。在 [四库核对 SQL](database/07d-audit.sql) 中查看 attempts 和 PASS。07C 的受理检查仅适用于终态回执到达前。
+模拟端每 2 秒扫描最多 10 条到期记录，投递重试间隔按 10、20、40、80、160 秒递增。只有收到 HTTP 200、匹配的 receiptNo 和 RECORDED 或 DUPLICATE 才确认投递。重启后继续处理未确认记录。07F 起总计最多投递 6 次，之后转人工核查。用 receiptNo 查全部尝试，用 traceId 查某次投递的 mock、shcpe、command 日志。在 [四库核对 SQL](database/07d-audit.sql) 中查看 attempts 和 PASS。07C 的受理检查仅适用于终态回执到达前。
 
 ## 第七步 · 逐票记账和主单汇总（07E）
 
@@ -445,7 +445,24 @@ $single = Read-Host '输入 DEMO508 所属申请号'
 
 使用 [三库核对 SQL](database/07e-audit.sql) 验证三条 PASS，核对每张票只有一次终态流水。请在 DEMO507 被再次使用前核验。测试预期双票单成功 31,000 元、失败 42,000 元，单票单成功 53,000 元。库存异常时主单保持待处理，通过 applyNo 和 receiptNo 关联排查，下一轮自动重试。
 
-后续按 07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
+## 第七步 · 超时查证、有限重试与对账（07F）
+
+升级前停旧服务，执行 [指令库升级脚本](database/07f-recovery.sql) 后运行 `.\demo.ps1 build -Offline`。本机已执行。新环境在首次启动 command 前完成该脚本。按 07C 启动 mock、shcpe、command、business，逐票结算还需要 store。所有演示接口仅供本机使用。
+
+1. 下发前先用条件更新将 READY 改为 UNKNOWN 并提交。即使 JVM 在网络请求后退出，指令端也能通过原编号恢复。后台每轮间隔 5 秒取最多 10 条到期记录，先更新尝试次数和下次查证时间，再调用报文服务。
+2. UNKNOWN 首次约 10 秒后查证。报文服务通过带演示令牌的 GET /mock/v1/transfers/{commandNo} 查证。只在响应匹配原编号且明确为 NOT_FOUND 时用原编号补发。连接异常、HTTP 404 或无法解析均不补发。已受理指令查无记录或票号、金额、受理编号不符时转人工核查。
+3. ACCEPTED 首次约 30 秒后查证。等待回执期间不重发交易。获取终态时复用 07D 的回执事务，允许主动查询与异步推送同时到达。恢复受理后重新计算等待终态的查证次数。
+4. 每个状态最多查证 6 次，间隔按 10、20、40、80、160 秒退避。指令查询返回 checks 和 recovery，达到上限或冲突时显示 MANUAL。该状态只停止主动查证，仍可接收有效回执。模拟端的回执推送有独立的六次上限。尚未设置外部告警。
+
+### 本机四库对账
+
+项目根目录运行 `.\reconcile.ps1` 单次核对，或在独立窗口执行 `.\reconcile.ps1 -IntervalSeconds 60` 周期执行，Ctrl+C 停止。脚本依赖本机 mysql.exe 和 .env，连接 127.0.0.1:3306，只读查询四个演示库。结果写入 D 盘项目 logs/reconcile-日期.log。单次发现差异时返回失败，周期模式记录后继续。该脚本用于开发环境，不需要给平台服务增加跨库权限。
+
+- [对账 SQL](database/07f-reconcile.sql) 检查申请总额、指令、模拟受理和回执、库存记账与结算明细。PENDING 包括未发送、等待渠道确认以及终态后 60 秒内等待结算的记录。issues 包含缺失、冲突和达到重试上限的记录。
+- 人工处理时先按 commandNo 核对原报文、receiptNo 和日志。确认异常已消除且允许恢复后，在 MySQL 当前会话执行 `SET @reviewed_command='已核实的指令UUID';`，再运行 [单条恢复脚本](database/07f-resume.sql)。仅重置演示企业 901/90101 达到上限的任务，不修改交易结果或库存。恢复 UNKNOWN 后若查证不存在可能再次发送原指令。
+- [自动化测试](draft-command/src/test/java/demo/command/CommandRecoveryTest.java) 覆盖渠道不可达、重试上限、明确未受理后补发、已受理指令查无记录及丢失终态回执。
+
+后续按 07G 线程池与压测推进。转出应答另按阶段总览验收。
 
 ## 1. 技术架构和选型
 
@@ -453,7 +470,7 @@ $single = Read-Host '输入 DEMO508 所属申请号'
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 07F 重试对账、07G 线程池和压测 |
+| 后续接入 | 阶段 07G 线程池和压测 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界

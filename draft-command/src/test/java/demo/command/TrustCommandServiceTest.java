@@ -16,7 +16,7 @@ class TrustCommandServiceTest {
         db.execute("CREATE TABLE command_batch(apply_no CHAR(36) PRIMARY KEY, tenant_id BIGINT, enterprise_id BIGINT)");
         db.execute("""
             CREATE TABLE command_record(command_no CHAR(36) PRIMARY KEY,tenant_id BIGINT,enterprise_id BIGINT,
-                apply_no CHAR(36),ticket_no VARCHAR(64),amount DECIMAL(20,2),status VARCHAR(24),acceptance_no CHAR(36),
+                apply_no CHAR(36),ticket_no VARCHAR(64),amount DECIMAL(20,2),status VARCHAR(24),check_attempts INT DEFAULT 0,acceptance_no CHAR(36),
                 UNIQUE(tenant_id,enterprise_id,apply_no,ticket_no))
             """);
         db.execute("CREATE TABLE command_result(command_no CHAR(36) PRIMARY KEY,receipt_no VARCHAR(64) UNIQUE,result_code VARCHAR(32))");

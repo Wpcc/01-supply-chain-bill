@@ -19,6 +19,8 @@ public class ExchangeAdapter implements Exchange {
     private final HttpClient client = HttpClient.newBuilder().proxy(HttpClient.Builder.NO_PROXY)
             .connectTimeout(Duration.ofMillis(700)).build();
     private final URI endpoint;
+    @Value("${DEMO_RECEIPT_TOKEN}")
+    private String token;
 
     public ExchangeAdapter(@Value("${mock.port}") int port) {
         endpoint = URI.create("http://127.0.0.1:" + port + "/mock/v1/transfers");
@@ -26,6 +28,40 @@ public class ExchangeAdapter implements Exchange {
 
     record Transfer(String requestId, String billNo, String amountFen) {}
     record Ack(String requestId, String acceptanceNo, String status) {}
+
+    @Override
+    public java.util.Map<String,String> lookup(String commandNo, String traceId) {
+        if (!UUID.fromString(commandNo).toString().equals(commandNo)
+                || !UUID.fromString(traceId).toString().equals(traceId))
+            throw new IllegalArgumentException("Invalid lookup");
+        try {
+            var request = HttpRequest.newBuilder(URI.create(endpoint+"/"+commandNo))
+                    .timeout(Duration.ofSeconds(2)).header("X-Trace-Id",traceId)
+                    .header("X-Demo-Token",token).GET().build();
+            var response = client.send(request,HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode()!=200) throw new IllegalStateException("Lookup unavailable");
+            var body = json.readTree(response.body());
+            if (!commandNo.equals(body.path("requestId").asText())) throw new IllegalStateException("Wrong request");
+            String status = body.path("status").asText();
+            var result = new java.util.HashMap<String,String>();
+            result.put("status",status);
+            log.info("traceId={} commandNo={} lookup={}",traceId,commandNo,status);
+            if ("NOT_FOUND".equals(status) && body.size()==2) return result;
+            if (!java.util.Set.of("ACCEPTED","SUCCESS","FAILED").contains(status))
+                throw new IllegalStateException("Invalid exchange status");
+            result.put("ticket",body.path("billNo").asText());
+            result.put("amount",new BigDecimal(body.path("amountFen").asText()).movePointLeft(2).toPlainString());
+            result.put("acceptanceNo",UUID.fromString(body.path("acceptanceNo").asText()).toString());
+            if (!"ACCEPTED".equals(status))
+                result.put("receiptNo",UUID.fromString(body.path("receiptNo").asText()).toString());
+            return result;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Lookup interrupted",e);
+        } catch (IOException e) {
+            throw new IllegalStateException("Lookup unavailable",e);
+        }
+    }
 
     @Override
     public String submit(String commandNo, String ticket, String amount, String traceId) {

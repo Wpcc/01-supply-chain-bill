@@ -33,6 +33,23 @@ public class ReceiptOutbox {
         callback=URI.create("http://127.0.0.1:"+port+"/exchange/v1/receipts");
     }
 
+    @GetMapping("/mock/v1/transfers/{commandNo}")
+    public Map<String,String> lookup(@PathVariable UUID commandNo,
+            @RequestHeader(value="X-Demo-Token",defaultValue="") String supplied,
+            @RequestHeader("X-Trace-Id") UUID trace) {
+        if (token.isBlank() || !token.equals(supplied)) throw new ResponseStatusException(FORBIDDEN);
+        var rows = db.query("""
+            SELECT a.acceptance_no,a.ticket_no,a.amount_fen,r.receipt_no,r.outcome
+            FROM exchange_acceptance a LEFT JOIN receipt_outbox r ON r.command_no=a.command_no
+            WHERE a.command_no=?
+            """,(rs,i) -> Map.of("requestId",commandNo.toString(),"acceptanceNo",rs.getString(1),
+                "billNo",rs.getString(2),"amountFen",rs.getBigDecimal(3).toPlainString(),
+                "receiptNo",rs.getString(4)==null ? "" : rs.getString(4),
+                "status",rs.getString(5)==null ? "ACCEPTED" : rs.getString(5)),commandNo.toString());
+        log.info("traceId={} commandNo={} lookup found={}",trace,commandNo,!rows.isEmpty());
+        return rows.isEmpty() ? Map.of("requestId",commandNo.toString(),"status","NOT_FOUND") : rows.get(0);
+    }
+
     @PostMapping("/mock/v1/transfers/{commandNo}/receipts/{outcome}")
     @ResponseStatus(ACCEPTED)
     @Transactional
@@ -60,13 +77,13 @@ public class ReceiptOutbox {
         var pending=db.query("""
             SELECT a.command_no,a.acceptance_no,r.receipt_no,a.ticket_no,a.amount_fen,r.outcome
             FROM receipt_outbox r JOIN exchange_acceptance a ON a.command_no=r.command_no
-            WHERE r.delivered_at IS NULL AND r.next_attempt<=NOW(3) ORDER BY r.next_attempt LIMIT 10
+            WHERE r.delivered_at IS NULL AND r.attempts<6 AND r.next_attempt<=NOW(3) ORDER BY r.next_attempt LIMIT 10
             """,(rs,n)->new Receipt(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),
                     rs.getBigDecimal(5).toPlainString(),rs.getString(6)));
         for (var r:pending) {
             if (db.update("""
-                UPDATE receipt_outbox SET attempts=attempts+1,next_attempt=NOW(3)+INTERVAL 10 SECOND
-                WHERE command_no=? AND delivered_at IS NULL AND next_attempt<=NOW(3)
+                UPDATE receipt_outbox SET next_attempt=TIMESTAMPADD(SECOND,10 << attempts,NOW(3)),attempts=attempts+1
+                WHERE command_no=? AND delivered_at IS NULL AND attempts<6 AND next_attempt<=NOW(3)
                 """,r.requestId())!=1) continue;
             String trace=UUID.randomUUID().toString();
             try {
