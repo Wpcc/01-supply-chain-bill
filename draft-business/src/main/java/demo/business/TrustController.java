@@ -173,7 +173,18 @@ public class TrustController {
     private void settle(Owner owner, Application app, String trace) {
         if (!"COMMAND_READY".equals(app.status()) || !"APPROVE".equals(app.action())) return;
         var rows = commands.list(owner.tenant(),owner.enterprise(),app.applyNo(),trace);
-        Map<String,Item> pending = new LinkedHashMap<>();
+        settleBatch(owner,app,trace,rows,item -> inventory.settle(owner.tenant(),owner.enterprise(),
+                app.applyNo(),item.ticket(),item.amount().toPlainString(),item.commandNo(),item.receiptNo(),
+                item.outcome(),trace));
+    }
+
+    void settleBatch(Owner owner, Application app, String trace, List<Map<String,String>> rows,
+                     java.util.function.Function<Item,String> post) {
+        if (app.details().isEmpty() || app.totalAmount()==null || app.details().stream()
+                .map(Item::amount).reduce(java.math.BigDecimal.ZERO,java.math.BigDecimal::add)
+                .compareTo(app.totalAmount())!=0)
+            throw new IllegalStateException("Invalid application total");
+        var pending = new ArrayList<Item>();
         var ids = new HashSet<String>();
         var receipts = new HashSet<String>();
         var details = new HashMap<String,Item>();
@@ -194,18 +205,23 @@ public class TrustController {
             if (!receipts.add(UUID.fromString(receipt).toString()) || row.get("acceptanceNo")==null)
                 throw new IllegalStateException("Invalid receipt");
             var result = new Item(item.ticket(),item.amount(),outcome,command,receipt);
-            if (item.outcome()==null) pending.put(item.ticket(),result);
+            if (item.outcome()==null) pending.add(result);
             else if (!item.equals(result)) throw new IllegalStateException("Settlement mismatch");
         }
         if (!details.isEmpty()) throw new IllegalStateException("Missing commands");
-        for (var item : pending.values()) {
-            String event = inventory.settle(owner.tenant(),owner.enterprise(),app.applyNo(),item.ticket(),
-                    item.amount().toPlainString(),item.commandNo(),item.receiptNo(),item.outcome(),trace);
-            if (!("SUCCESS".equals(item.outcome()) ? "TRANSFERRED" : "RELEASED").equals(event))
-                throw new IllegalStateException("Posting not confirmed");
-            forms.recordPosting(owner,app.applyNo(),item);
-            log.info("traceId={} applyNo={} ticket={} receiptNo={} posting={}",
-                    trace,app.applyNo(),item.ticket(),item.receiptNo(),event);
+        for (var item : pending) {
+            try {
+                String event = post.apply(item);
+                if (!("SUCCESS".equals(item.outcome()) ? "TRANSFERRED" : "RELEASED").equals(event))
+                    throw new IllegalStateException("Posting not confirmed");
+                forms.recordPosting(owner,app.applyNo(),item);
+                log.info("traceId={} applyNo={} ticket={} receiptNo={} posting={}",
+                        trace,app.applyNo(),item.ticket(),item.receiptNo(),event);
+            } catch (RuntimeException e) {
+                // Retry only unconfirmed postings. Other tickets can finish in this scan.
+                log.warn("traceId={} applyNo={} ticket={} receiptNo={} posting pending",
+                        trace,app.applyNo(),item.ticket(),item.receiptNo(),e);
+            }
         }
         // Rotate orders still waiting for receipts behind the next page.
         forms.defer(app);

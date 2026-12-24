@@ -411,7 +411,9 @@ $single = Read-Host '输入 DEMO508 所属申请号'
 
 先在本机 MySQL 执行 [结算表脚本](database/07e-settlement.sql)，再运行 `.\demo.ps1 build -Offline`。本机已建表。已有终态回执时，只需启动 Nacos、MySQL、Redis，分别运行 `.\demo.ps1 command`、`.\demo.ps1 store`、`.\demo.ps1 business`。服务启动后会自动处理已有的 COMMAND_READY 申请。新申请还需按前文启动审批、模拟端和报文服务。
 
-业务端每轮结束 5 秒后再扫描最多 10 张待处理主单，通过 Dubbo 查询指令，核对全批票号、金额、指令号和终态回执。每张已确认的票单独记账，不用等同批其他票收到回执。
+业务端每轮结束 5 秒后再扫描最多 10 张待处理主单，通过 Dubbo 查询指令，核对全批票号、金额、指令号和终态回执。主单总额或逐票金额不匹配时，整批暂停，不写入库存。校验通过后，每张已确认的票单独记账，不用等同批其他票收到回执。单票调用超时或记账失败时，日志记录 posting pending，同批其他票在本轮继续处理。后续扫描只重试尚未确认的票。
+
+[批次结算测试](draft-business/src/test/java/demo/business/SettlementBatchTest.java) 使用 H2 和 Spring 事务验证三种情况。第一张票超时后第二张仍能结算，后续只重试第一张。两张票都失败时，最后一条回执到达后才将主单置为 FAILED，原因是 ALL_FAILED。若第二张票金额不匹配，第一张也不会触发库存写入。测试随 `.\demo.ps1 build -Offline` 运行，不改本机 MySQL 样例。
 
 | 指令结果 | 库存状态 | 原锁状态 | 新增流水 |
 |---|---|---|---|
