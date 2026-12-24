@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，终态回执和出库尚未接入。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，库存处理和主单汇总留到 07E。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -330,7 +330,7 @@ $run = Read-Host '输入本轮 12 位 run'
 
 业务端负责申请状态，指令端负责逐票指令及回执。两端只通过 Dubbo 交换数据。申请号 applyNo 关联整批票据，commandNo 标识一张票的一次业务指令，receiptNo 标识模拟渠道的回执。07A 只查指令，不生成指令或改变锁票状态。
 
-1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，依次执行此 SQL、[07B 升级脚本](database/07b-command.sql) 和 [07C 升级脚本](database/07c-exchange.sql)，再运行 `.\demo.ps1 build -Offline`。
+1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，依次执行此 SQL、[07B 升级脚本](database/07b-command.sql)、[07C 升级脚本](database/07c-exchange.sql) 和 [07D 回执表](database/07d-receipts.sql)，再运行 `.\demo.ps1 build -Offline`。
 2. 确认本机 Nacos 已启动。分别在两个 PowerShell 7 窗口运行 `.\demo.ps1 command` 和 `.\demo.ps1 business`。完整申请流程还需要 store、workflow。指令端复用 .env 的 NACOS_*、MYSQL_*，无需 Redis。
 3. 在 Nacos 的 DRAFT_DEMO 分组查看 demo.api.TrustCommands。默认端口 20883，可在启动前设置 COMMAND_PORT。该服务只暴露 Dubbo 接口，HTTP 仍走业务端。
 4. 使用 06F 留下的 trust-demo 待发申请，在第三个窗口执行以下命令。不要再次运行准备样例的脚本。
@@ -383,7 +383,31 @@ Invoke-RestMethod "$base/$id/dispatch" -Method Post -Headers $owner
 
 **联调验收**  执行 `.\check-exchange.ps1 -ApplyNo $no` 会下发该单全部指令，并验证跨租户拦截、日志、重放和改金额冲突。要验证离线场景，先对尚未受理的整单停 mock，执行同一脚本并加 `-ExpectOffline`，再启动 mock 去掉该参数重试。自定义端口时 mock、shcpe 的 MOCK_PORT 应相同，脚本传入 -MockPort 和 -Port。使用 [四库核对 SQL](database/07c-audit.sql) 检查金额、受理编号、库存锁和终态回执。07B 的 READY 检查仅适用于发送前。
 
-后续按 07D 回执去重、07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
+## 第七步 · 模拟票交所异步回执（07D）
+
+模拟端为每条已受理指令单独产生一个终态。手动指定模拟结果后立即返回 HTTP 202 和 receiptNo，后台任务独立发起 HTTP 回调。业务端查询通过 Dubbo 读取指令及回执。主单仍为 COMMAND_READY，库存仍为 LOCKED，阶段 07E 再处理两者。
+
+1. 在本机 MySQL 执行 [回执投递表](database/07d-receipts.sql)，然后 `.\demo.ps1 build -Offline`。本机已建表。首次部署时，启动 mock 前也需完成此升级。
+2. 启动 Nacos，在独立窗口分别用 `.\demo.ps1` 启动 command、shcpe、business、mock。shcpe 新增本机 HTTP 端口 18091。自定义端口时 mock 和 shcpe 的 RECEIPT_PORT 必须相同。两个进程通过启动脚本共享自动生成的本机令牌文件 `.env.receipt`，也可预设相同的 DEMO_RECEIPT_TOKEN。文件已被 Git 忽略，勿提交或打印令牌。此机制仅供本机演示。
+3. 先完成 07C 受理。脚本会实际写入模拟终态，DEMO506 和 DEMO508 成功，DEMO507 失败。同一条指令不能改判。
+
+```powershell
+$pair = Read-Host '输入 DEMO506 和 DEMO507 所属申请号'
+$single = Read-Host '输入 DEMO508 所属申请号'
+.\check-receipts.ps1 -ApplyNo $pair,$single
+```
+
+| 路径 | 行为 |
+|---|---|
+| POST /mock/v1/transfers/{commandNo}/receipts/{SUCCESS 或 FAILED} | 受理记录加行锁，持久化唯一 receiptNo。同结果重放返回原编号，改判返回 409 |
+| POST /exchange/v1/receipts | shcpe 校验本机令牌和报文，把分换成元，经 ExchangeReceipts.record 调用指令端 |
+| GET /api/trust/transfers/{applyNo}/commands | 业务端按租户和企业查询，逐票返回 status、acceptanceNo、receiptNo |
+
+指令端在同一事务中锁定指令，校验受理号、票号、金额，写入 command_result 并把 ACCEPTED 更新为 SUCCESS 或 FAILED。同一回执重放返回 200 DUPLICATE。内容或编号冲突返回 409，不覆盖终态。未确认受理返回 503，需先按 07C 恢复原指令。
+
+模拟端每 2 秒扫描最多 10 条到期记录，投递前将下次尝试时间顺延 10 秒。只有收到 HTTP 200、匹配的 receiptNo 和 RECORDED 或 DUPLICATE 才确认投递。重启后继续处理未确认记录。当前持续失败会一直重试，尚无死信或告警。用 receiptNo 查全部尝试，用 traceId 查某次投递的 mock、shcpe、command 日志。在 [四库核对 SQL](database/07d-audit.sql) 中查看 attempts 和 PASS。07C 的受理检查仅适用于终态回执到达前。
+
+后续按 07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
 
 ## 1. 技术架构和选型
 
@@ -462,7 +486,7 @@ flowchart LR
 |---|---|---|
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
 | draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
-| draft_mock（07C 已建） | exchange_acceptance | 指令号主键，受理号唯一，金额单位为分 |
+| draft_mock（07D 已升级） | exchange_acceptance、receipt_outbox | 指令号主键，受理号唯一，金额单位为分 |
 | draft_command（07C 已升级） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |

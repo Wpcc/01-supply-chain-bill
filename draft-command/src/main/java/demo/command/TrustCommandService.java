@@ -98,7 +98,8 @@ public class TrustCommandService implements TrustCommands {
     public List<Map<String,String>> list(long tenant, long enterprise, String applyNo, String traceId) {
         validate(tenant,enterprise,applyNo,traceId);
         List<Map<String,String>> rows = db.query("""
-                SELECT command_no, ticket_no, status, amount, acceptance_no FROM command_record
+                SELECT c.command_no, ticket_no, status, amount, acceptance_no, r.receipt_no
+                FROM command_record c LEFT JOIN command_result r ON r.command_no=c.command_no
                 WHERE tenant_id=? AND enterprise_id=? AND apply_no=? ORDER BY ticket_no
                 """, (rs,i) -> {
                     Map<String,String> row = new HashMap<>();
@@ -107,6 +108,7 @@ public class TrustCommandService implements TrustCommands {
                     row.put("status",rs.getString(3));
                     row.put("amount",rs.getBigDecimal(4).toPlainString());
                     if (rs.getString(5)!=null) row.put("acceptanceNo",rs.getString(5));
+                    if (rs.getString(6)!=null) row.put("receiptNo",rs.getString(6));
                     return row;
                 },tenant,enterprise,applyNo);
         log.info("traceId={} applyNo={} commands={}",traceId,applyNo,rows.size());

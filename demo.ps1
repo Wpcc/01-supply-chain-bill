@@ -94,6 +94,21 @@ try {
       $profiles += "mysql"
     }
     if ($profiles.Count) { $profileArgs += "--spring.profiles.active=" + ($profiles -join ",") }
+    if ($Task -in 'mock','shcpe' -and !$env:DEMO_RECEIPT_TOKEN) {
+      # One shared local credential. Never pass it on the Java command line.
+      $file=Join-Path $PSScriptRoot '.env.receipt'
+      if (!(Test-Path -LiteralPath $file)) {
+        $value=[guid]::NewGuid().ToString('N')+[guid]::NewGuid().ToString('N')
+        try { New-Item -Path $file -ItemType File -Value $value -ErrorAction Stop | Out-Null }
+        catch { if (!(Test-Path -LiteralPath $file)) { throw } }
+      }
+      $env:DEMO_RECEIPT_TOKEN=[IO.File]::ReadAllText($file).Trim()
+      $loadedKeys+='DEMO_RECEIPT_TOKEN'
+    }
+    if ($Task -eq 'shcpe') {
+      $receiptPort=if($env:RECEIPT_PORT){[int]$env:RECEIPT_PORT}else{18091}
+      $profileArgs += "--server.port=$receiptPort"
+    }
     if ($Task -eq 'mock') {
       # A business SERVER_PORT in the same terminal must not override the mock listener.
       $mockPort=if($env:MOCK_PORT){[int]$env:MOCK_PORT}else{18090}

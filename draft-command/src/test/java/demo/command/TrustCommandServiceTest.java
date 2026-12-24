@@ -19,6 +19,7 @@ class TrustCommandServiceTest {
                 apply_no CHAR(36),ticket_no VARCHAR(64),amount DECIMAL(20,2),status VARCHAR(24),acceptance_no CHAR(36),
                 UNIQUE(tenant_id,enterprise_id,apply_no,ticket_no))
             """);
+        db.execute("CREATE TABLE command_result(command_no CHAR(36) PRIMARY KEY,receipt_no VARCHAR(64) UNIQUE,result_code VARCHAR(32))");
         var service = new TrustCommandService(db);
         var tx = new TransactionTemplate(new DataSourceTransactionManager(source));
         String no = UUID.randomUUID().toString(), trace = UUID.randomUUID().toString();
