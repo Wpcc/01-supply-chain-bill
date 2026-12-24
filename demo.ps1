@@ -6,9 +6,20 @@ param(
 )
 $ErrorActionPreference='Stop'
 Push-Location $PSScriptRoot
-$oldHome=$env:JAVA_HOME
+$previousEnv=@{}
+foreach ($name in 'JAVA_HOME','JAVA_TOOL_OPTIONS','TEMP','TMP') {
+  $previousEnv[$name]=[Environment]::GetEnvironmentVariable($name,'Process')
+}
 $loadedKeys = @()
 try {
+  # Scope cache and scratch files to this checkout, including forked test JVMs.
+  $javaHomeDir=Join-Path $PSScriptRoot 'work/java-home'
+  $repo=Join-Path $javaHomeDir '.m2/repository'
+  $tempDir=Join-Path $PSScriptRoot 'work/build-tmp'
+  foreach ($dir in $repo,$tempDir) { [IO.Directory]::CreateDirectory($dir) | Out-Null }
+  $env:TEMP=$tempDir
+  $env:TMP=$tempDir
+  $env:JAVA_TOOL_OPTIONS=($env:JAVA_TOOL_OPTIONS + ' "-Djava.io.tmpdir=' + $tempDir + '" "-Duser.home=' + $javaHomeDir + '"').Trim()
   if (!$Jdk) {
     $Jdk=if(Test-Path 'D:\soft\Java\jdk-17.0.3.1\bin\javac.exe') {'D:\soft\Java\jdk-17.0.3.1'} else {$env:JAVA_HOME}
   }
@@ -16,8 +27,9 @@ try {
     throw 'Provide a JDK 17 directory via -Jdk or JDK17_HOME'
   }
   $env:JAVA_HOME=$Jdk
+  $mavenArgs=@('-gs','local-settings.xml',"-Dmaven.repo.local=$repo",'-ntp')
   if ($Task -eq 'build') {
-    $options=@('-gs','local-settings.xml',"-Dmaven.repo.local=$HOME/.m2/repository",'-ntp')
+    $options=$mavenArgs
     if ($Offline) {$options+='-o'}
     & mvn.cmd @options package
   } elseif ($Task -eq 'check') {
@@ -75,7 +87,7 @@ try {
     }
     if ($Task -eq "workflow-check") {
       if (!$env:MYSQL_USERNAME -or !$env:MYSQL_PASSWORD) {throw "Configure MYSQL_USERNAME and MYSQL_PASSWORD in .env"}
-      $opts=@("-gs","local-settings.xml","-Dmaven.repo.local=$HOME/.m2/repository","-ntp","-pl","draft-workflow","-Dtest=TrustMySqlIT")
+      $opts=$mavenArgs+@("-pl","draft-workflow","-Dtest=TrustMySqlIT")
       if ($Offline) { $opts+="-o" }
       & mvn.cmd @opts test
       if ($LASTEXITCODE) { throw "Workflow verification failed" }
@@ -119,7 +131,9 @@ try {
   if ($LASTEXITCODE) {throw "$Task failed ($LASTEXITCODE)"}
 } finally {
   foreach ($key in $loadedKeys) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
-  $env:JAVA_HOME=$oldHome
+  foreach ($name in $previousEnv.Keys) {
+    [Environment]::SetEnvironmentVariable($name,$previousEnv[$name],'Process')
+  }
   Pop-Location
 }
 

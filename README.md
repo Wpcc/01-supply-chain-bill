@@ -29,6 +29,18 @@
 
 在 D:\code\interview-all\01-supply-chain-bill 打开 PowerShell。使用本机 JDK 17、Maven 3.9、MySQL、Redis 和 Nacos。脚本优先读取 JDK17_HOME，其次使用 D:\soft\Java\jdk-17.0.3.1 或 JAVA_HOME。旧版 mysql-demo.ps1 和 prepare-locks.ps1 仅供历史隔离实验，正常开发不要执行。
 
+**项目构建目录**  通过 `.\demo.ps1 build`、`.\demo.ps1 workflow-check` 或服务启动命令运行时，脚本将缓存和临时文件放在当前仓库所在盘。本机仓库在 D 盘，JDK 17 和 Maven 也安装在 D 盘。脚本退出时恢复调用终端的环境变量。
+
+| 用途 | 相对项目根目录的位置 |
+|---|---|
+| Maven 本地仓库 | `work/java-home/.m2/repository/` |
+| JVM 用户目录和客户端缓存 | `work/java-home/` |
+| TEMP、TMP 和 Java 临时文件 | `work/build-tmp/` |
+| 编译产物与测试报告 | 各模块 `target/` |
+| 应用日志 | `logs/` |
+
+本机已复制依赖缓存，可以直接运行 `.\demo.ps1 build -Offline`。新检出或新增依赖后先运行一次 `.\demo.ps1 build` 下载缺失依赖。不要清空 work 后直接离线构建。脚本不会自动读取原用户目录的 Maven settings.xml。如需用户配置，可将其放入 `work/java-home/.m2/settings.xml`。IDEA 直接运行或单独调用 mvn 不经过脚本，需单独设置 Maven 本地仓库和 JVM 参数，或在 IDEA 终端使用上述脚本。
+
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
 | MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow、draft_command、draft_mock | 四个有状态平台服务和模拟端各自使用独立库 |
