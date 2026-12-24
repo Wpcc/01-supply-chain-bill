@@ -33,6 +33,28 @@ public class ReceiptOutbox {
         callback=URI.create("http://127.0.0.1:"+port+"/exchange/v1/receipts");
     }
 
+    @PostMapping("/mock/v1/transfers/{commandNo}/returns/{returnNo}/{decision}")
+    @Transactional
+    public Map<String,String> respond(@PathVariable UUID commandNo,@PathVariable UUID returnNo,
+            @PathVariable String decision,@RequestHeader("X-Trace-Id") UUID trace,
+            @RequestHeader(value="X-Demo-Token",defaultValue="") String supplied) {
+        if (token.isBlank() || !token.equals(supplied)) throw new ResponseStatusException(FORBIDDEN);
+        if (!Set.of("SIGN","REJECT").contains(decision)) throw new ResponseStatusException(BAD_REQUEST);
+        if (db.queryForList("""
+                SELECT command_no FROM receipt_outbox WHERE command_no=? AND outcome='SUCCESS' FOR UPDATE
+                """,commandNo.toString()).isEmpty()) throw new ResponseStatusException(CONFLICT);
+        db.update("""
+            INSERT INTO return_response(return_no,command_no,decision) VALUES(?,?,?)
+            ON DUPLICATE KEY UPDATE return_no=return_no
+            """,returnNo.toString(),commandNo.toString(),decision);
+        if (db.queryForList("""
+                SELECT return_no FROM return_response WHERE return_no=? AND command_no=? AND decision=?
+                """,returnNo.toString(),commandNo.toString(),decision).isEmpty())
+            throw new ResponseStatusException(CONFLICT);
+        log.info("traceId={} returnNo={} decision={}",trace,returnNo,decision);
+        return Map.of("returnNo",returnNo.toString(),"commandNo",commandNo.toString(),"decision",decision);
+    }
+
     @GetMapping("/mock/v1/transfers/{commandNo}")
     public Map<String,String> lookup(@PathVariable UUID commandNo,
             @RequestHeader(value="X-Demo-Token",defaultValue="") String supplied,

@@ -110,6 +110,41 @@ public class TrustInventoryService implements TrustInventory {
     }
 
     @Override
+    public String receive(long tenant,long enterprise,String applyNo,String ticket,String commandNo,
+                          String returnNo,String traceId) {
+        for (String id : List.of(applyNo,commandNo,returnNo,traceId))
+            if (!UUID.fromString(id).toString().equals(id)) throw new IllegalArgumentException("Invalid identifier");
+        if (!ticket.matches("DEMO[0-9]{3}") || tenant<=0 || enterprise<=0)
+            throw new IllegalArgumentException("Invalid owner or ticket");
+        String result=tx.execute(s -> {
+            // Only the exact transfer that produced the current inventory version can be reversed.
+            int version=jdbc.queryForObject("""
+                SELECT f.inventory_version FROM trust_posting p
+                JOIN trust_batch b ON b.apply_no=p.apply_no
+                JOIN inventory_flow f ON f.tenant_id=b.tenant_id AND f.enterprise_id=b.enterprise_id
+                WHERE p.apply_no=? AND p.ticket_no=? AND p.command_no=? AND p.outcome='SUCCESS'
+                AND b.tenant_id=? AND b.enterprise_id=? AND f.ticket_no=? AND f.request_id=?
+                AND f.event_type='TRANSFERRED' FOR UPDATE
+                """,Integer.class,applyNo,ticket,commandNo,tenant,enterprise,ticket,"XT:"+applyNo+":"+ticket);
+            var prior=jdbc.queryForList("SELECT return_no FROM trust_return_posting WHERE command_no=? FOR UPDATE",
+                    String.class,commandNo);
+            if (!prior.isEmpty()) {
+                if (!prior.contains(returnNo)) throw new IllegalStateException("Already returned");
+                return "RECEIVED";
+            }
+            var cmd=new Command(tenant,enterprise,ticket,"RT:"+returnNo,"TRUST",false,traceId);
+            if (reservations.change(cmd,version,"TRANSFERRED","AVAILABLE")!=1)
+                throw new IllegalStateException("Transfer version mismatch");
+            reservations.append(cmd,"RECEIVED",version+1);
+            jdbc.update("INSERT INTO trust_return_posting(command_no,return_no,inventory_version) VALUES(?,?,?)",
+                    commandNo,returnNo,version+1);
+            return "RECEIVED";
+        });
+        log.info("traceId={} returnNo={} ticket={} posting={}",traceId,returnNo,ticket,result);
+        return result;
+    }
+
+    @Override
     public String settle(long tenant, long enterprise, String applyNo, String ticket, String amount,
                          String commandNo, String receiptNo, String outcome, String traceId) {
         for (String id : List.of(applyNo,commandNo,receiptNo,traceId))

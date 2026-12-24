@@ -29,7 +29,10 @@ SELECT k.command_no, BINARY COALESCE(c.apply_no,'-') apply_no, BINARY COALESCE(c
             OR BINARY p.apply_no<>BINARY c.apply_no OR BINARY s.apply_no<>BINARY c.apply_no OR BINARY p.ticket_no<>BINARY c.ticket_no OR BINARY s.ticket_no<>BINARY c.ticket_no
             OR BINARY p.outcome<>BINARY c.status OR BINARY s.outcome<>BINARY c.status THEN 'POSTING_MISMATCH'
        WHEN l.state IS NULL OR l.state<>IF(c.status='SUCCESS','CONSUMED','RELEASED')
-            OR i.id IS NULL OR (c.status='SUCCESS' AND i.status<>'TRANSFERRED')
+            OR i.id IS NULL OR (c.status='SUCCESS' AND back.command_no IS NULL
+                AND (i.status<>'TRANSFERRED' OR i.version<>f.inventory_version))
+            OR (back.command_no IS NOT NULL AND (c.status<>'SUCCESS' OR back.inventory_version<>f.inventory_version+1
+                OR i.version<back.inventory_version OR (i.version=back.inventory_version AND i.status<>'AVAILABLE')))
             OR (i.version=f.inventory_version AND c.status='FAILED' AND i.status<>'AVAILABLE')
             OR f.event_type IS NULL OR f.event_type<>IF(c.status='SUCCESS','TRANSFERRED','RELEASED')
             OR f.inventory_version>i.version THEN 'INVENTORY_MISMATCH'
@@ -47,6 +50,7 @@ LEFT JOIN draft_business.trust_detail d ON BINARY d.apply_no=BINARY c.apply_no A
 LEFT JOIN totals t ON BINARY t.apply_no=BINARY c.apply_no
 LEFT JOIN draft_business.trust_settlement s ON BINARY s.command_no=BINARY k.command_no
 LEFT JOIN draft_store.trust_posting p ON BINARY p.command_no=BINARY k.command_no
+LEFT JOIN draft_store.trust_return_posting back ON BINARY back.command_no=BINARY k.command_no
 LEFT JOIN draft_store.inventory_lock l ON l.tenant_id=c.tenant_id AND l.enterprise_id=c.enterprise_id
     AND BINARY l.request_id=BINARY CONCAT('XT:',c.apply_no,':',c.ticket_no)
 LEFT JOIN draft_store.inventory_flow f ON f.tenant_id=c.tenant_id AND f.enterprise_id=c.enterprise_id
@@ -58,4 +62,26 @@ SELECT '-',BINARY a.apply_no,BINARY d.ticket_no,'MISSING_COMMAND'
 FROM draft_business.trust_apply a JOIN draft_business.trust_detail d ON BINARY d.apply_no=BINARY a.apply_no
 LEFT JOIN draft_command.command_record c ON BINARY c.apply_no=BINARY a.apply_no AND BINARY c.ticket_no=BINARY d.ticket_no
 WHERE (a.status IN ('COMMAND_READY','PARTIAL_SUCCESS','SUCCESS') OR a.reason='ALL_FAILED')
-  AND c.command_no IS NULL;
+  AND c.command_no IS NULL
+UNION ALL
+SELECT BINARY x.command_no,BINARY x.apply_no,BINARY x.ticket_no,
+    CASE WHEN c.status IS NULL OR c.status<>'SUCCESS' OR x.amount<>c.amount THEN 'RETURN_SOURCE_MISMATCH'
+         WHEN x.status IN ('SIGNING','REJECTING') THEN 'PENDING'
+         WHEN x.status='PENDING' AND y.return_no IS NULL AND z.return_no IS NULL THEN 'PENDING'
+         WHEN x.status='REJECTED' AND y.decision='REJECT' AND z.return_no IS NULL THEN 'OK'
+         WHEN x.status='SIGNED' AND y.decision='SIGN' AND z.return_no IS NOT NULL
+              AND f.event_type='RECEIVED' AND f.inventory_version=z.inventory_version THEN 'OK'
+         ELSE 'RETURN_MISMATCH' END
+FROM draft_business.trust_return_order x
+LEFT JOIN draft_command.command_record c ON BINARY c.command_no=BINARY x.command_no
+    AND c.tenant_id=x.tenant_id AND c.enterprise_id=x.enterprise_id
+    AND BINARY c.ticket_no=BINARY x.ticket_no AND BINARY c.apply_no=BINARY x.apply_no
+LEFT JOIN draft_mock.return_response y ON BINARY y.return_no=BINARY x.return_no AND BINARY y.command_no=BINARY x.command_no
+LEFT JOIN draft_store.trust_return_posting z ON BINARY z.return_no=BINARY x.return_no AND BINARY z.command_no=BINARY x.command_no
+LEFT JOIN draft_store.inventory_flow f ON f.tenant_id=x.tenant_id AND f.enterprise_id=x.enterprise_id
+    AND BINARY f.ticket_no=BINARY x.ticket_no AND BINARY f.request_id=BINARY CONCAT('RT:',x.return_no)
+UNION ALL
+SELECT BINARY p.command_no,'-','-','ORPHAN_RETURN'
+FROM draft_store.trust_return_posting p LEFT JOIN draft_business.trust_return_order x
+  ON BINARY p.return_no=BINARY x.return_no AND BINARY p.command_no=BINARY x.command_no
+WHERE x.return_no IS NULL;

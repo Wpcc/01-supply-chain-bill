@@ -64,6 +64,31 @@ public class ExchangeAdapter implements Exchange {
     }
 
     @Override
+    public String respond(String commandNo,String returnNo,String decision,String traceId) {
+        for (String id : java.util.List.of(commandNo,returnNo,traceId))
+            if (!UUID.fromString(id).toString().equals(id)) throw new IllegalArgumentException("Invalid identifier");
+        if (!java.util.Set.of("SIGN","REJECT").contains(decision)) throw new IllegalArgumentException("Invalid decision");
+        var uri=URI.create(endpoint+"/"+commandNo+"/returns/"+returnNo+"/"+decision);
+        var request=HttpRequest.newBuilder(uri).timeout(Duration.ofSeconds(2))
+                .header("X-Trace-Id",traceId).header("X-Demo-Token",token)
+                .POST(HttpRequest.BodyPublishers.noBody()).build();
+        try {
+            var response=client.send(request,HttpResponse.BodyHandlers.ofString());
+            log.info("traceId={} returnNo={} mockHttp={}",traceId,returnNo,response.statusCode());
+            if (response.statusCode()!=200) throw new IllegalStateException("Unconfirmed return");
+            var ack=json.readTree(response.body());
+            if (!returnNo.equals(ack.path("returnNo").asText()) || !commandNo.equals(ack.path("commandNo").asText())
+                    || !decision.equals(ack.path("decision").asText())) throw new IllegalStateException("Return mismatch");
+            return decision;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Response interrupted",e);
+        } catch (IOException e) {
+            throw new IllegalStateException("Return channel unavailable",e);
+        }
+    }
+
+    @Override
     public String submit(String commandNo, String ticket, String amount, String traceId) {
         if (!UUID.fromString(commandNo).toString().equals(commandNo)
                 || !UUID.fromString(traceId).toString().equals(traceId)

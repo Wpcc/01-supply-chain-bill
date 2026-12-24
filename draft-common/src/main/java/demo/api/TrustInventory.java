@@ -4,6 +4,8 @@ import java.util.List;
 import java.util.Map;
 
 public interface TrustInventory {
+    String receive(long tenant, long enterprise, String applyNo, String ticket, String commandNo,
+                   String returnNo, String traceId);
     String settle(long tenant, long enterprise, String applyNo, String ticket, String amount,
                   String commandNo, String receiptNo, String outcome, String traceId);
 

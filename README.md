@@ -1,10 +1,10 @@
-# 供应链票据 SaaS · 从库存查询到信托转入
+# 供应链票据 SaaS · 从库存查询到信托转入与转出
 
 本仓库是独立教学复现。仅使用虚构票据和本地服务。以下九节分别记录原项目线索、复现设计及验证方法。同事口述与截图提供背景，不能用作线上配置、实测报告或个人职责证明。
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。新环境启动业务端前务必完成 [07E 结算表](database/07e-settlement.sql) 等前置表的初始化。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 已接入转出应答，性能实验暂缓。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -16,7 +16,7 @@
 | 04 | 已完成 | 单票锁定、释放、幂等与并发控制 | draft-store、draft-common、draft-business | 信托与贴现抢同一张票只有一方成功，旧通知不能释放新占用，流水写入失败可回滚 |
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
 | 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
-| 07 | 进行中 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
+| 07 | 功能已完成，07G 暂缓 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
 | 08 | 规划中 | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
 | 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
@@ -370,7 +370,7 @@ Invoke-RestMethod "http://127.0.0.1:8081/api/trust/transfers/$no/commands" -Head
 
 本阶段按单条指令显式发送，便于观察每张票的受理状态。仅处理 DEMO 票据，使用自定义 JSON 联调协议。模拟端独立于平台，监听 127.0.0.1，不注册到 Nacos。报文服务只连本机，不使用代理或重定向。
 
-1. 停止旧版进程，在 07B 的基础上执行 [07C 数据库脚本](database/07c-exchange.sql)，再运行 `.\demo.ps1 build -Offline`。本机已完成建表。新环境首次运行当前指令服务前也需完成此升级。
+1. 停止旧版进程，在 07B 的基础上执行 [07C 数据库脚本](database/07c-exchange.sql)，再运行 `.\demo.ps1 build -Offline`。本机已完成建表。联调后可执行[转出明细核对](database/07h-audit.sql)，检查应答、库存和签收流水。新环境首次运行当前指令服务前也需完成此升级。
 2. 启动本机 Nacos。在四个 PowerShell 窗口分别执行 `.\demo.ps1 mock`、`.\demo.ps1 shcpe`、`.\demo.ps1 command`、`.\demo.ps1 business`。mock 使用本机 MySQL，shcpe 无状态。新建申请还需要 store 和 workflow。
 3. 如果本机同时启动多个 JVM 出现 Windows 1455 内存分配失败，可先关闭本轮服务，在各个测试窗口临时设置 `$env:JAVA_TOOL_OPTIONS='-Xms24m -Xmx144m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -Xss512k'` 再启动。这组参数仅供本机演示，关闭窗口后恢复。
 4. 使用 07B 申请号。下方命令只发送选中的一条，查询时可对比其余票据。
@@ -462,7 +462,41 @@ $single = Read-Host '输入 DEMO508 所属申请号'
 - 人工处理时先按 commandNo 核对原报文、receiptNo 和日志。确认异常已消除且允许恢复后，在 MySQL 当前会话执行 `SET @reviewed_command='已核实的指令UUID';`，再运行 [单条恢复脚本](database/07f-resume.sql)。仅重置演示企业 901/90101 达到上限的任务，不修改交易结果或库存。恢复 UNKNOWN 后若查证不存在可能再次发送原指令。
 - [自动化测试](draft-command/src/test/java/demo/command/CommandRecoveryTest.java) 覆盖渠道不可达、重试上限、明确未受理后补发、已受理指令查无记录及丢失终态回执。
 
-后续按 07G 线程池与压测推进。转出应答另按阶段总览验收。
+07G 线程池与压测暂缓，继续开发业务功能。
+
+## 第七步 · 信托转出、签收与拒绝（07H）
+
+本地演示约定受托方 Demo Trustee（trustee-demo）将一张已成功转入的整票退回原企业（trust-demo，租户 901、企业 90101）。转出入口根据原单推导接收方、原指令和金额。只允许原主单 SUCCESS 或 PARTIAL_SUCCESS 中的成功明细。演示账号通过请求头切换，尚无正式鉴权。该流程使用自定义模拟应答协议，不对接真实机构。
+
+先完成 07A 至 07F 建表，执行 [转出表脚本](database/07h-returns.sql)，再运行 `.\demo.ps1 build -Offline`。本机已完成建表。联调后可执行[转出明细核对](database/07h-audit.sql)，检查应答、库存和签收流水。启动本机 MySQL、Redis、Nacos 后，分别在终端执行 `.\demo.ps1 mock`、`.\demo.ps1 shcpe`、`.\demo.ps1 command`、`.\demo.ps1 store` 和 `.\demo.ps1 business`。已有转入结果可以直接使用，无需重新发起审批。
+
+| HTTP 入口 | 用途 |
+|---|---|
+| POST /api/trust/returns | 受托方发起，requestId 为 1～48 位大写字母、数字、下划线或连字符。相同内容重放返回原单 |
+| GET /api/trust/returns | 双方查看范围内的 PENDING 待办，pending=false 包含历史，page 从 1 开始，每页 20 条 |
+| GET /api/trust/returns/{returnNo} | 查看金额、原申请、决定和处理状态 |
+| POST /api/trust/returns/{returnNo}/decision | 原企业提交 SIGN 或 REJECT，意见必填，最长 500 个 UTF-16 代码单元 |
+
+```powershell
+$base = 'http://127.0.0.1:8081/api/trust/returns'
+$trustee = @{'X-Demo-User'='trustee-demo'}
+$receiver = @{'X-Demo-User'='trust-demo'}
+$no = Read-Host '输入有成功票可退回的转入申请号'
+$ticket = Read-Host '输入对应成功票号'
+$offer = @{requestId="OUT-$no".ToUpperInvariant();applyNo=$no;ticket=$ticket} | ConvertTo-Json
+$order = Invoke-RestMethod $base -Method Post -Headers $trustee -ContentType application/json -Body $offer
+Invoke-RestMethod $base -Headers $receiver
+$choice = Read-Host '确认票号后输入 SIGN 或 REJECT'
+$body = @{action=$choice;opinion='核对完成'} | ConvertTo-Json
+Invoke-RestMethod "$base/$($order.returnNo)/decision" -Method Post -Headers $receiver -ContentType 'application/json; charset=utf-8' -Body $body
+```
+
+- PENDING 只能被一个决定占用。签收进入 SIGNING，拒绝进入 REJECTING。相同决定和意见可重放，改判或更改意见返回 409。接收方以外的企业查询该编号返回 404。
+- 业务端 → 指令端 → 报文服务 → 模拟票交所。模拟端按 returnNo 确认决定。签收确认后库存端按原出库版本从 TRANSFERRED 改为 AVAILABLE，追加一条 RECEIVED 流水，转出单最终为 SIGNED。原转入单和回执保留历史。
+- 拒绝确认后转出单为 REJECTED，票据仍为 TRANSFERRED。受托方可以换新 requestId 再发起。签收后同一原指令不能再发起。
+- 远程结果未确认时返回 202。业务端每 15 秒扫描超过 15 秒的处理中单据，重试沿用同一个 returnNo。持续失败按 returnNo 查日志，暂未设置转出重试上限。
+
+执行 `.\check-return.ps1 -Pair $pair -Single $single` 会签收 DEMO506、拒绝 DEMO508 并检查 DEMO507 不可转出。已验收后可以使用原请求号重放。仅在首次验证库存离线时加 -StoreOffline，恢复库存端后用 GET 查询直到 SIGNED。运行 `.\reconcile.ps1` 核对原单与转出单，旧的 07E 库存快照仅适用于签收前。
 
 ## 1. 技术架构和选型
 
@@ -470,7 +504,7 @@ $single = Read-Host '输入 DEMO508 所属申请号'
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 07G 线程池和压测 |
+| 后续接入 | 阶段 08 银行直连贴现，07G 性能实验暂缓 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -539,9 +573,9 @@ flowchart LR
 
 | 业务库及进度 | 表 | 关键约束 |
 |---|---|---|
-| draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch、trust_posting | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
-| draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision、trust_settlement | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
-| draft_mock（07D 已升级） | exchange_acceptance、receipt_outbox | 指令号主键，受理号唯一，金额单位为分 |
+| draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch、trust_posting、trust_return_posting | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
+| draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision、trust_settlement、trust_return_order | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
+| draft_mock（07D 已升级） | exchange_acceptance、receipt_outbox、return_response | 指令号主键，受理号唯一，金额单位为分 |
 | draft_command（07C 已升级） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |

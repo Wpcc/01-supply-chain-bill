@@ -66,6 +66,19 @@ public class TrustCommandService implements TrustCommands {
     }
 
     @Override
+    public String respond(long tenant, long enterprise, String applyNo, String commandNo, String returnNo,
+                          String decision, String traceId) {
+        validate(tenant,enterprise,applyNo,traceId);
+        var original=find(tenant,enterprise,applyNo,commandNo,traceId);
+        if (!"SUCCESS".equals(original.get("status")) || original.get("receiptNo")==null
+                || !Set.of("SIGN","REJECT").contains(decision))
+            throw new IllegalStateException("Transfer not eligible for return");
+        String result=exchange.respond(commandNo,returnNo,decision,traceId);
+        log.info("traceId={} returnNo={} commandNo={} decision={}",traceId,returnNo,commandNo,result);
+        return result;
+    }
+
+    @Override
     public Map<String,String> dispatch(long tenant, long enterprise, String applyNo, String commandNo, String traceId) {
         validate(tenant,enterprise,applyNo,traceId);
         var row = find(tenant,enterprise,applyNo,commandNo,traceId);

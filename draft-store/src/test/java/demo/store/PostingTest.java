@@ -47,5 +47,14 @@ class PostingTest {
         for (int i=0;i<2;i++) assertEquals("TRANSFERRED",store.settle(901,90101,no,"DEMO506","31000.00",c,r,"SUCCESS",id()));
         assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM inventory_flow",Integer.class));
         assertEquals("SETTLED",db.queryForObject("SELECT result FROM trust_batch",String.class));
+        db.execute("CREATE TABLE trust_return_posting(command_no CHAR(36) PRIMARY KEY,return_no CHAR(36) UNIQUE,inventory_version INT)");
+        String returnNo=id();
+        assertEquals("RECEIVED",store.receive(901,90101,no,"DEMO506",c,returnNo,id()));
+        assertEquals("AVAILABLE",db.queryForObject("SELECT status FROM bill_inventory WHERE ticket_no='DEMO506'",String.class));
+        db.update("UPDATE bill_inventory SET status='LOCKED',version=version+1 WHERE ticket_no='DEMO506'");
+        assertEquals("RECEIVED",store.receive(901,90101,no,"DEMO506",c,returnNo,id()));
+        assertThrows(IllegalStateException.class,()->store.receive(901,90101,no,"DEMO506",c,id(),id()));
+        assertEquals("LOCKED",db.queryForObject("SELECT status FROM bill_inventory WHERE ticket_no='DEMO506'",String.class));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM inventory_flow WHERE event_type='RECEIVED'",Integer.class));
     }
 }

@@ -29,6 +29,7 @@ class CommandRecoveryTest {
                 if (state.equals("NOT_FOUND")) return Map.of("status",state);
                 return Map.of("status",state,"ticket","DEMO508","amount","53000.00","acceptanceNo",ack,"receiptNo",receipt);
             }
+            public String respond(String command,String no,String decision,String trace) { throw new AssertionError(); }
             public String submit(String command,String ticket,String amount,String trace) {
                 assertEquals(id,command);
                 submits++;
