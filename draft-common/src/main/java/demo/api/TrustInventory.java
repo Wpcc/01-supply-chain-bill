@@ -4,6 +4,9 @@ import java.util.List;
 import java.util.Map;
 
 public interface TrustInventory {
+    String settle(long tenant, long enterprise, String applyNo, String ticket, String amount,
+                  String commandNo, String receiptNo, String outcome, String traceId);
+
     // Snapshot only. OK does not reserve any tickets.
     String preCheck(long tenant, long enterprise, String date, List<String> tickets, String traceId);
 

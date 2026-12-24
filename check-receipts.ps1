@@ -15,7 +15,7 @@ function Test-Callback($payload,$code,$authorized=$true){
 foreach($no in $ApplyNo){
     $url="http://127.0.0.1:$Port/api/trust/transfers/$no/commands"
     $app=Invoke-RestMethod $url -Headers $owner
-    if(!$app.items.Count -or $app.status -ne 'COMMAND_READY'){throw 'Missing command batch'}
+    if(!$app.items.Count -or $app.status -notin 'COMMAND_READY','PARTIAL_SUCCESS','SUCCESS','FAILED'){throw 'Missing command batch'}
     foreach($item in $app.items){
         $outcome=$expected[$item.ticket]
         if(!$outcome -or !$item.acceptanceNo){throw 'Expected accepted demo ticket'}

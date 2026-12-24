@@ -11,11 +11,34 @@ import static org.springframework.http.HttpStatus.*;
 
 @Repository
 class TrustApplications {
-    record Item(String ticket, BigDecimal amount) {}
+    record Item(String ticket, BigDecimal amount, String outcome, String commandNo, String receiptNo) {}
+    record Summary(int successCount, int failedCount, int pendingCount,
+                   BigDecimal successAmount, BigDecimal failedAmount) {
+        static Summary of(List<Item> details) {
+            int successes=0, failures=0;
+            BigDecimal paid=BigDecimal.ZERO.setScale(2), failed=BigDecimal.ZERO.setScale(2);
+            for (var item : details) {
+                if ("SUCCESS".equals(item.outcome())) {
+                    successes++;
+                    paid=paid.add(item.amount());
+                } else if ("FAILED".equals(item.outcome())) {
+                    failures++;
+                    failed=failed.add(item.amount());
+                } else if (item.outcome()!=null) throw new IllegalStateException("Invalid outcome");
+            }
+            return new Summary(successes,failures,details.size()-successes-failures,paid,failed);
+        }
+
+        String status() {
+            if (pendingCount>0) return "COMMAND_READY";
+            if (successCount==0) return "FAILED";
+            return failedCount==0 ? "SUCCESS" : "PARTIAL_SUCCESS";
+        }
+    }
     record Form(String requestId, String trustee, LocalDate businessDate, List<String> tickets) {}
     record Application(String applyNo, String requestId, String trustee, LocalDate businessDate,
                        String status, String reason, BigDecimal totalAmount, List<Item> details,
-                       String instanceId, String taskId, String reviewer, String action, String opinion) {
+                       String instanceId, String taskId, String reviewer, String action, String opinion, Summary summary) {
         List<String> tickets() { return details.stream().map(Item::ticket).toList(); }
     }
     record Pending(Owner owner, String no) {}
@@ -67,13 +90,17 @@ class TrustApplications {
             """,no,owner.tenant(),owner.enterprise());
         if (rows.isEmpty()) throw new ResponseStatusException(NOT_FOUND);
         var row = rows.get(0);
-        var details = db.query("SELECT ticket_no,amount FROM trust_detail WHERE apply_no=? ORDER BY ticket_no",
-                (rs,i) -> new Item(rs.getString(1),rs.getBigDecimal(2)),no);
+        var details = db.query("""
+                SELECT d.ticket_no,d.amount,s.outcome,s.command_no,s.receipt_no FROM trust_detail d
+                LEFT JOIN trust_settlement s ON s.apply_no=d.apply_no AND s.ticket_no=d.ticket_no
+                WHERE d.apply_no=? ORDER BY d.ticket_no
+                """,(rs,i) -> new Item(rs.getString(1),rs.getBigDecimal(2),rs.getString(3),
+                        rs.getString(4),rs.getString(5)),no);
         return new Application(no,(String)row.get("request_id"),(String)row.get("trustee"),
                 LocalDate.parse(row.get("business_date").toString()),(String)row.get("status"),
                 (String)row.get("reason"),(BigDecimal)row.get("total_amount"),details,
                 (String)row.get("instance_id"),(String)row.get("task_id"),(String)row.get("reviewer"),
-                (String)row.get("action"),(String)row.get("opinion"));
+                (String)row.get("action"),(String)row.get("opinion"),"APPROVE".equals(row.get("action")) ? Summary.of(details) : null);
     }
 
     @Transactional
@@ -162,6 +189,36 @@ class TrustApplications {
 
     void commandsReady(String no) {
         db.update("UPDATE trust_apply SET status='COMMAND_READY' WHERE apply_no=? AND status='PENDING_COMMAND'",no);
+    }
+
+    @Transactional
+    public void recordPosting(Owner owner, String no, Item item) {
+        String status = db.queryForObject("""
+            SELECT status FROM trust_apply WHERE apply_no=? AND tenant_id=? AND enterprise_id=? FOR UPDATE
+            """,String.class,no,owner.tenant(),owner.enterprise());
+        var app = get(owner,no);
+        var original = app.details().stream().filter(d -> d.ticket().equals(item.ticket())).findFirst().orElseThrow();
+        if (item.equals(original)) return;
+        if (!"COMMAND_READY".equals(status) || !"APPROVE".equals(app.action()) || original.outcome()!=null
+                || !item.amount().equals(original.amount()) || !Set.of("SUCCESS","FAILED").contains(item.outcome()))
+            throw new IllegalStateException("Conflicting settlement");
+        db.update("""
+            INSERT INTO trust_settlement(apply_no,ticket_no,command_no,receipt_no,outcome) VALUES(?,?,?,?,?)
+            """,no,item.ticket(),item.commandNo(),item.receiptNo(),item.outcome());
+        var summary = get(owner,no).summary();
+        if (summary.pendingCount()==0) {
+            if (app.totalAmount().compareTo(summary.successAmount().add(summary.failedAmount()))!=0)
+                throw new IllegalStateException("Settlement total mismatch");
+            db.update("UPDATE trust_apply SET status=?,reason=? WHERE apply_no=?",
+                    summary.status(),summary.successCount()==0 ? "ALL_FAILED" : null,no);
+        }
+    }
+
+    List<Pending> awaitingReceipts() {
+        return db.query("""
+            SELECT tenant_id,enterprise_id,apply_no FROM trust_apply
+            WHERE status='COMMAND_READY' ORDER BY updated_at,apply_no LIMIT 10
+            """,(rs,i) -> new Pending(new Owner(rs.getLong(1),rs.getLong(2)),rs.getString(3)));
     }
 
     List<Pending> pending() {

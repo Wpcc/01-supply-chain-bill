@@ -109,6 +109,64 @@ public class TrustInventoryService implements TrustInventory {
         return answer;
     }
 
+    @Override
+    public String settle(long tenant, long enterprise, String applyNo, String ticket, String amount,
+                         String commandNo, String receiptNo, String outcome, String traceId) {
+        for (String id : List.of(applyNo,commandNo,receiptNo,traceId))
+            if (!UUID.fromString(id).toString().equals(id)) throw new IllegalArgumentException("Invalid identifier");
+        if (tenant<=0 || enterprise<=0 || !ticket.matches("DEMO[0-9]{3}")
+                || !Set.of("SUCCESS","FAILED").contains(outcome))
+            throw new IllegalArgumentException("Invalid posting");
+        boolean success = "SUCCESS".equals(outcome);
+        String event = success ? "TRANSFERRED" : "RELEASED";
+        var cmd = new Command(tenant,enterprise,ticket,"XT:"+applyNo+":"+ticket,"TRUST",!success,traceId);
+        String result = tx.execute(s -> {
+            var batch = jdbc.queryForMap("""
+                SELECT tickets,amounts,result FROM trust_batch
+                WHERE apply_no=? AND tenant_id=? AND enterprise_id=? FOR UPDATE
+                """,applyNo,tenant,enterprise);
+            var tickets = Arrays.asList(batch.get("tickets").toString().split(","));
+            int index = tickets.indexOf(ticket);
+            if (index<0 || !Set.of("LOCKED","SETTLING","SETTLED").contains(batch.get("result"))
+                    || !amount.equals(batch.get("amounts").toString().split(",")[index]))
+                throw new IllegalStateException("Batch mismatch");
+
+            // A failed ticket may already belong to a newer order. Check the original posting first.
+            var prior = jdbc.queryForList("""
+                SELECT command_no,receipt_no,outcome FROM trust_posting WHERE apply_no=? AND ticket_no=?
+                """,applyNo,ticket);
+            if (!prior.isEmpty()) {
+                var row = prior.get(0);
+                if (!commandNo.equals(row.get("command_no")) || !receiptNo.equals(row.get("receipt_no"))
+                        || !outcome.equals(row.get("outcome")))
+                    throw new IllegalStateException("Conflicting posting");
+                return event;
+            }
+            int version = jdbc.queryForObject("""
+                SELECT version FROM bill_inventory WHERE tenant_id=? AND enterprise_id=?
+                  AND ticket_no=? AND face_amount=? AND status='LOCKED' FOR UPDATE
+                """,Integer.class,tenant,enterprise,ticket,new BigDecimal(amount));
+            if (reservations.change(cmd,version,"LOCKED",success ? "TRANSFERRED" : "AVAILABLE")!=1)
+                throw new IllegalStateException("Inventory changed");
+            if (jdbc.update("""
+                UPDATE inventory_lock SET state=?,released_at=NOW(3)
+                WHERE tenant_id=? AND enterprise_id=? AND request_id=? AND ticket_no=?
+                  AND purpose='TRUST' AND state='LOCKED'
+                """,success ? "CONSUMED" : "RELEASED",tenant,enterprise,cmd.ref(),ticket)!=1)
+                throw new IllegalStateException("Not lock owner");
+            reservations.append(cmd,event,version+1);
+            jdbc.update("""
+                INSERT INTO trust_posting(apply_no,ticket_no,command_no,receipt_no,outcome) VALUES(?,?,?,?,?)
+                """,applyNo,ticket,commandNo,receiptNo,outcome);
+            int count = jdbc.queryForObject("SELECT COUNT(*) FROM trust_posting WHERE apply_no=?",Integer.class,applyNo);
+            jdbc.update("UPDATE trust_batch SET result=? WHERE apply_no=?",
+                    count==tickets.size() ? "SETTLED" : "SETTLING",applyNo);
+            return event;
+        });
+        log.info("traceId={} applyNo={} ticket={} receiptNo={} posting={}",traceId,applyNo,ticket,receiptNo,result);
+        return result;
+    }
+
     private String change(long tenant, long enterprise, String no, List<String> tickets, LocalDate date,
                           boolean release, String trace, List<Bill> bills) {
         if (!release && date.isBefore(LocalDate.now(ZoneId.of("Asia/Shanghai")))) return "INVALID_DATE";

@@ -164,10 +164,64 @@ public class TrustController {
         log.info("traceId={} applyNo={} status={}",trace,current.applyNo(),current.status());
         int code = switch (current.status()) {
             case "LOCKING","STARTING_REVIEW","RELEASING","DECIDING","PENDING_COMMAND" -> 202;
-            case "FAILED" -> 409;
+            case "FAILED" -> "ALL_FAILED".equals(current.reason()) ? 200 : 409;
             default -> 200;
         };
         return ResponseEntity.status(code).header("X-Trace-Id",trace).body(current);
+    }
+
+    private void settle(Owner owner, Application app, String trace) {
+        if (!"COMMAND_READY".equals(app.status()) || !"APPROVE".equals(app.action())) return;
+        var rows = commands.list(owner.tenant(),owner.enterprise(),app.applyNo(),trace);
+        Map<String,Item> pending = new LinkedHashMap<>();
+        var ids = new HashSet<String>();
+        var receipts = new HashSet<String>();
+        var details = new HashMap<String,Item>();
+        app.details().forEach(d -> details.put(d.ticket(),d));
+        // Validate the full batch before changing inventory, even when only one receipt is ready.
+        for (var row : rows) {
+            var item = details.remove(row.get("ticket"));
+            String command = row.get("commandNo"), outcome = row.get("status");
+            if (item==null || !item.amount().toPlainString().equals(row.get("amount"))
+                    || !ids.add(UUID.fromString(command).toString()))
+                throw new IllegalStateException("Invalid command batch");
+            if (!Set.of("SUCCESS","FAILED").contains(outcome)) {
+                if (item.outcome()!=null || !Set.of("READY","UNKNOWN","ACCEPTED").contains(outcome))
+                    throw new IllegalStateException("Unexpected command state");
+                continue;
+            }
+            String receipt = row.get("receiptNo");
+            if (!receipts.add(UUID.fromString(receipt).toString()) || row.get("acceptanceNo")==null)
+                throw new IllegalStateException("Invalid receipt");
+            var result = new Item(item.ticket(),item.amount(),outcome,command,receipt);
+            if (item.outcome()==null) pending.put(item.ticket(),result);
+            else if (!item.equals(result)) throw new IllegalStateException("Settlement mismatch");
+        }
+        if (!details.isEmpty()) throw new IllegalStateException("Missing commands");
+        for (var item : pending.values()) {
+            String event = inventory.settle(owner.tenant(),owner.enterprise(),app.applyNo(),item.ticket(),
+                    item.amount().toPlainString(),item.commandNo(),item.receiptNo(),item.outcome(),trace);
+            if (!("SUCCESS".equals(item.outcome()) ? "TRANSFERRED" : "RELEASED").equals(event))
+                throw new IllegalStateException("Posting not confirmed");
+            forms.recordPosting(owner,app.applyNo(),item);
+            log.info("traceId={} applyNo={} ticket={} receiptNo={} posting={}",
+                    trace,app.applyNo(),item.ticket(),item.receiptNo(),event);
+        }
+        // Rotate orders still waiting for receipts behind the next page.
+        forms.defer(app);
+    }
+
+    @Scheduled(fixedDelay=5000, initialDelay=5000)
+    public void settleReceipts() {
+        for (var entry : forms.awaitingReceipts()) {
+            String trace = UUID.randomUUID().toString();
+            var app = forms.get(entry.owner(),entry.no());
+            try { settle(entry.owner(),app,trace); }
+            catch (RuntimeException e) {
+                log.error("traceId={} applyNo={} settlement pending",trace,entry.no(),e);
+                forms.defer(app);
+            }
+        }
     }
 
     @Scheduled(fixedDelay=15000, initialDelay=15000)
