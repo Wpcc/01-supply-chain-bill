@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 4 个可启动服务和 1 个共享模块。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。模拟下发、回执和最终出库尚未接入。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 指令与回执进行中。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，终态回执和出库尚未接入。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -31,9 +31,9 @@
 
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
-| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow、draft_command | 四个服务各自使用独立库 |
+| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow、draft_command、draft_mock | 四个有状态平台服务和模拟端各自使用独立库 |
 | Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
-| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 四个服务 |
+| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 五个平台服务 |
 
 1. 使用本机已配置的 MySQL 和 Redis。若 Nacos 未启动，在独立窗口执行 `$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'` 和 `& D:\soft\nacos\bin\startup.cmd -m standalone`。保留鉴权。
 2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。三端均启用 nacos 和 mysql，库存端还启用 redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
@@ -330,7 +330,7 @@ $run = Read-Host '输入本轮 12 位 run'
 
 业务端负责申请状态，指令端负责逐票指令及回执。两端只通过 Dubbo 交换数据。申请号 applyNo 关联整批票据，commandNo 标识一张票的一次业务指令，receiptNo 标识模拟渠道的回执。07A 只查指令，不生成指令或改变锁票状态。
 
-1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，依次执行此 SQL 和 [07B 升级脚本](database/07b-command.sql)，再运行 `.\demo.ps1 build -Offline`。
+1. 本机 MySQL 3306 已执行 [建库建表脚本](database/07a-command.sql)。新环境先完成 06F，依次执行此 SQL、[07B 升级脚本](database/07b-command.sql) 和 [07C 升级脚本](database/07c-exchange.sql)，再运行 `.\demo.ps1 build -Offline`。
 2. 确认本机 Nacos 已启动。分别在两个 PowerShell 7 窗口运行 `.\demo.ps1 command` 和 `.\demo.ps1 business`。完整申请流程还需要 store、workflow。指令端复用 .env 的 NACOS_*、MYSQL_*，无需 Redis。
 3. 在 Nacos 的 DRAFT_DEMO 分组查看 demo.api.TrustCommands。默认端口 20883，可在启动前设置 COMMAND_PORT。该服务只暴露 Dubbo 接口，HTTP 仍走业务端。
 4. 使用 06F 留下的 trust-demo 待发申请，在第三个窗口执行以下命令。不要再次运行准备样例的脚本。
@@ -354,7 +354,36 @@ Invoke-RestMethod "http://127.0.0.1:8081/api/trust/transfers/$no/commands" -Head
 
 **验收**  旧申请使用上节的 check-command.ps1。新环境可一次性执行 [单票样例](database/07b-fixture.sql) 后运行 `.\check-command-approval.ps1`，验证审批通过、重复提交同一决定和保留锁票。脚本使用固定请求号与当天业务日期，跨日请改用已生成的申请号查询。样例会保留 DEMO508 的待发指令。用 [三库核对 SQL](database/07b-audit.sql) 检查 DEMO506、507、508，每张已准备的样例票应各有一行 PASS。
 
-后续按 07C 模拟渠道与报文、07D 回执去重、07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
+## 第七步 · 模拟票交所受理（07C）
+
+本阶段按单条指令显式发送，便于观察每张票的受理状态。仅处理 DEMO 票据，使用自定义 JSON 联调协议。模拟端独立于平台，监听 127.0.0.1，不注册到 Nacos。报文服务只连本机，不使用代理或重定向。
+
+1. 停止旧版进程，在 07B 的基础上执行 [07C 数据库脚本](database/07c-exchange.sql)，再运行 `.\demo.ps1 build -Offline`。本机已完成建表。新环境首次运行当前指令服务前也需完成此升级。
+2. 启动本机 Nacos。在四个 PowerShell 窗口分别执行 `.\demo.ps1 mock`、`.\demo.ps1 shcpe`、`.\demo.ps1 command`、`.\demo.ps1 business`。mock 使用本机 MySQL，shcpe 无状态。新建申请还需要 store 和 workflow。
+3. 如果本机同时启动多个 JVM 出现 Windows 1455 内存分配失败，可先关闭本轮服务，在各个测试窗口临时设置 `$env:JAVA_TOOL_OPTIONS='-Xms24m -Xmx144m -XX:+UseSerialGC -XX:ActiveProcessorCount=2 -Xss512k'` 再启动。这组参数仅供本机演示，关闭窗口后恢复。
+4. 使用 07B 申请号。下方命令只发送选中的一条，查询时可对比其余票据。
+
+```powershell
+$no = Read-Host '输入申请号'
+$base = "http://127.0.0.1:8081/api/trust/transfers/$no/commands"
+$owner = @{'X-Demo-User'='trust-demo'}
+(Invoke-RestMethod $base -Headers $owner).items | Format-Table
+$id = Read-Host '输入要发送的 commandNo'
+Invoke-RestMethod "$base/$id/dispatch" -Method Post -Headers $owner
+```
+
+| 层级 | 调用与语义 |
+|---|---|
+| draft-business | 校验申请归属、审批通过和 COMMAND_READY。请求只带编号，票号和金额来自指令库 |
+| draft-command | 只发送 READY 或 UNKNOWN。已受理指令重放直接返回原记录，不重复扣票 |
+| draft-shcpe | 通过 Dubbo 暴露 demo.api.Exchange，默认 SHCPE_PORT 为 20884。把金额从元转为整数字符串形式的分，校验返回的请求号、状态和受理编号 |
+| draft-mock | POST /mock/v1/transfers，默认 MOCK_PORT 为 18090。按 requestId 即 commandNo 去重。相同内容返回 HTTP 202 和原 acceptanceNo，改票号或金额返回 409 |
+
+业务 HTTP 200 和 ACCEPTED 表示已收到受理确认。此时主单仍为 COMMAND_READY，库存保持锁定，command_result 没有终态回执。业务 HTTP 202 和 UNKNOWN 表示没有可靠确认。业务端与指令端之间调用失败时返回 503 DISPATCH_UNCONFIRMED，先查原指令。此阶段需手动用原编号重发。并发请求可能多次抵达模拟端，唯一键保证只有一条受理记录；确认写入后，晚到的失败不会覆盖 ACCEPTED。
+
+**联调验收**  执行 `.\check-exchange.ps1 -ApplyNo $no` 会下发该单全部指令，并验证跨租户拦截、日志、重放和改金额冲突。要验证离线场景，先对尚未受理的整单停 mock，执行同一脚本并加 `-ExpectOffline`，再启动 mock 去掉该参数重试。自定义端口时 mock、shcpe 的 MOCK_PORT 应相同，脚本传入 -MockPort 和 -Port。使用 [四库核对 SQL](database/07c-audit.sql) 检查金额、受理编号、库存锁和终态回执。07B 的 READY 检查仅适用于发送前。
+
+后续按 07D 回执去重、07E 部分成功及主单汇总、07F 重试对账、07G 线程池与压测推进。转出应答另按阶段总览验收。
 
 ## 1. 技术架构和选型
 
@@ -396,6 +425,7 @@ Invoke-RestMethod "http://127.0.0.1:8081/api/trust/transfers/$no/commands" -Head
 - 信托批量申请经 TrustController → TrustInventory → TrustInventoryService，超时 5 秒。业务端和库存端分别提交本地事务；结果未知由业务端定时任务重试。
 
 - 审批经 TrustReview 和 ReviewInbox 调用工作流服务，超时 5 秒。
+- 下发经业务端 → 指令端 → draft-shcpe → 本机模拟端。外层 Dubbo 超时 5 秒，内层 3.5 秒，HTTP 请求超时 2 秒，连接超时 700 毫秒。
 - 指令生成经 TrustController → TrustCommands.prepare → TrustCommandService，超时 5 秒。
 - 逐票指令查询经 CommandController → TrustCommands → TrustCommandService，超时 5 秒。
 
@@ -420,7 +450,7 @@ flowchart LR
   JOB --> B
 ```
 
-四个服务分别写入 logs/draft-business.log、logs/draft-store.log、logs/draft-workflow.log、logs/draft-command.log。按天和 20 MB 滚动，每服务归档最多 30 天、1 GB，容量先到会缩短保留期。当前 traceId 由业务端生成并显式传给相应的下游服务。
+平台和模拟端分别写入 logs/draft-business.log、logs/draft-store.log、logs/draft-workflow.log、logs/draft-command.log、logs/draft-shcpe.log、logs/draft-mock.log。按天和 20 MB 滚动，每服务归档最多 30 天、1 GB，容量先到会缩短保留期。当前 traceId 由业务端生成并显式传给相应的下游服务。
 
 上线前需完成鉴权、租户隔离、TLS、端口隔离、受支持的 JDK 17 安全补丁升级、备份恢复演练及容器日志卷挂载。RPC、数据库和管理端仅限内网。计划用 Alloy、Loki、Grafana 集中查日志，关联业务单号、指令号、traceId。独立保留审批审计及库存流水。禁止记录凭据、合同正文和完整银行账号。当前无鉴权，禁止直接暴露到公网。
 
@@ -432,7 +462,8 @@ flowchart LR
 |---|---|---|
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
 | draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
-| draft_command（07B 已建） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
+| draft_mock（07C 已建） | exchange_acceptance | 指令号主键，受理号唯一，金额单位为分 |
+| draft_command（07C 已升级） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_thirdparty（规划） | bank_order_step、bank_request_log | 逐步保存外部状态与脱敏摘要 |
 

@@ -1,5 +1,5 @@
 param(
-  [ValidateSet('build','store','business','check','workflow','command','workflow-check')]
+  [ValidateSet('build','store','business','check','workflow','command','shcpe','mock','workflow-check')]
   [string]$Task='build',
   [string]$Jdk=$env:JDK17_HOME,
   [switch]$Offline, [switch]$Nacos, [switch]$MySQL, [switch]$Redis
@@ -42,9 +42,9 @@ try {
     } finally {$client.Dispose()}
     return
   } else {
-    # All services use local Nacos. Each service owns a MySQL database. Only store uses Redis.
-    $Nacos = $Task -ne "workflow-check"
-    $MySQL = $true
+    # The mock is HTTP-only. The exchange adapter is stateless.
+    $Nacos = $Task -notin 'workflow-check','mock'
+    $MySQL = $Task -ne 'shcpe'
     if ($Task -eq "store") { $MySQL = $true; $Redis = $true }
     $profileArgs = @()
     if ($Redis -and $Task -ne "store") { throw "Use -Redis only on store" }
@@ -94,6 +94,11 @@ try {
       $profiles += "mysql"
     }
     if ($profiles.Count) { $profileArgs += "--spring.profiles.active=" + ($profiles -join ",") }
+    if ($Task -eq 'mock') {
+      # A business SERVER_PORT in the same terminal must not override the mock listener.
+      $mockPort=if($env:MOCK_PORT){[int]$env:MOCK_PORT}else{18090}
+      $profileArgs += "--server.port=$mockPort"
+    }
     & "$Jdk/bin/java.exe" -jar "draft-$Task/target/draft-$Task-0.4.0.jar" @profileArgs
   }
   if ($LASTEXITCODE) {throw "$Task failed ($LASTEXITCODE)"}

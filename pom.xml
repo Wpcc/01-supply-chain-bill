@@ -21,5 +21,7 @@
     <module>draft-business</module>
     <module>draft-workflow</module>
     <module>draft-command</module>
+    <module>draft-shcpe</module>
+    <module>draft-mock</module>
   </modules>
 </project>

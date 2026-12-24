@@ -1,6 +1,8 @@
 package demo.command;
 
 import demo.api.TrustCommands;
+import demo.api.Exchange;
+import org.apache.dubbo.config.annotation.DubboReference;
 import java.util.*;
 import java.math.BigDecimal;
 import org.springframework.transaction.annotation.Transactional;
@@ -12,6 +14,9 @@ import org.springframework.jdbc.core.JdbcTemplate;
 public class TrustCommandService implements TrustCommands {
     private static final Logger log = LoggerFactory.getLogger(TrustCommandService.class);
     private final JdbcTemplate db;
+
+    @DubboReference(check=false,retries=0,timeout=3500)
+    private Exchange exchange;
 
     public TrustCommandService(JdbcTemplate db) { this.db = db; }
 
@@ -61,10 +66,39 @@ public class TrustCommandService implements TrustCommands {
     }
 
     @Override
+    public Map<String,String> dispatch(long tenant, long enterprise, String applyNo, String commandNo, String traceId) {
+        validate(tenant,enterprise,applyNo,traceId);
+        var row = find(tenant,enterprise,applyNo,commandNo,traceId);
+        if (row.isEmpty() || !Set.of("READY","UNKNOWN").contains(row.get("status"))) return row;
+        // No DB transaction across HTTP. Concurrent attempts use the same channel idempotency key.
+        String acceptance;
+        try {
+            acceptance = exchange.submit(commandNo,row.get("ticket"),row.get("amount"),traceId);
+            if (!UUID.fromString(acceptance).toString().equals(acceptance))
+                throw new IllegalStateException("Invalid acknowledgement");
+        } catch (RuntimeException e) {
+            log.warn("traceId={} applyNo={} commandNo={} exchange outcome unknown",traceId,applyNo,commandNo,e);
+            db.update("UPDATE command_record SET status='UNKNOWN' WHERE command_no=? AND status='READY'",commandNo);
+            return find(tenant,enterprise,applyNo,commandNo,traceId);
+        }
+        db.update("""
+                UPDATE command_record SET status='ACCEPTED',acceptance_no=?
+                WHERE command_no=? AND status IN ('READY','UNKNOWN')
+                """,acceptance,commandNo);
+        log.info("traceId={} applyNo={} commandNo={} acceptanceNo={}",traceId,applyNo,commandNo,acceptance);
+        return find(tenant,enterprise,applyNo,commandNo,traceId);
+    }
+
+    private Map<String,String> find(long tenant, long enterprise, String applyNo, String commandNo, String traceId) {
+        return list(tenant,enterprise,applyNo,traceId).stream()
+                .filter(r -> r.get("commandNo").equals(commandNo)).findFirst().orElseGet(HashMap::new);
+    }
+
+    @Override
     public List<Map<String,String>> list(long tenant, long enterprise, String applyNo, String traceId) {
         validate(tenant,enterprise,applyNo,traceId);
         List<Map<String,String>> rows = db.query("""
-                SELECT command_no, ticket_no, status, amount FROM command_record
+                SELECT command_no, ticket_no, status, amount, acceptance_no FROM command_record
                 WHERE tenant_id=? AND enterprise_id=? AND apply_no=? ORDER BY ticket_no
                 """, (rs,i) -> {
                     Map<String,String> row = new HashMap<>();
@@ -72,6 +106,7 @@ public class TrustCommandService implements TrustCommands {
                     row.put("ticket",rs.getString(2));
                     row.put("status",rs.getString(3));
                     row.put("amount",rs.getBigDecimal(4).toPlainString());
+                    if (rs.getString(5)!=null) row.put("acceptanceNo",rs.getString(5));
                     return row;
                 },tenant,enterprise,applyNo);
         log.info("traceId={} applyNo={} commands={}",traceId,applyNo,rows.size());
