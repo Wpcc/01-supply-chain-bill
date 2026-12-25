@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 07 已接入转出应答，性能实验暂缓。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08A 已接入直贴申请，性能实验暂缓。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -17,7 +17,7 @@
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
 | 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
 | 07 | 功能已完成，07G 暂缓 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
-| 08 | 规划中 | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
+| 08 | 进行中（08A） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
 | 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
 | 11 | 规划中 | 企业端、运营端、票据生命周期与渠道扩展 | draft-spypc、draft-business、draft-store、draft-yiliantong、draft-command | 从页面完成信托与贴现；验证出票、承兑、收票、背书和沂链通模拟渠道的状态流转 |
@@ -498,13 +498,35 @@ Invoke-RestMethod "$base/$($order.returnNo)/decision" -Method Post -Headers $rec
 
 执行 `.\check-return.ps1 -Pair $pair -Single $single` 会签收 DEMO506、拒绝 DEMO508 并检查 DEMO507 不可转出。已验收后可以使用原请求号重放。仅在首次验证库存离线时加 -StoreOffline，恢复库存端后用 GET 查询直到 SIGNED。运行 `.\reconcile.ps1` 核对原单与转出单，旧的 07E 库存快照仅适用于签收前。
 
+## 第八步 · 银行直贴试算、申请和撤回（08A）
+
+本阶段演示企业持有一张可用票据，选择一家准入银行，确认报价并提交待审批申请。两家模拟银行按租户和企业配置在 draft_business.discount_offer，可通过 enabled、annual_bps、max_days、ceiling 设置准入、年利率基点、最长期限和单票上限。单票上限不代表授信余额。申请快照保存在 discount_apply。
+
+在已完成 07H 的本机环境执行 [08A 初始化脚本](database/08a-discount.sql)，使用 JDK 17 在项目目录运行 ` .\demo.ps1 build -Offline `。启动 MySQL、Redis 和 Nacos 后，分别运行 `.\demo.ps1 store` 和 `.\demo.ps1 business`。用 PowerShell 7 执行 [直贴联调脚本](check-discount.ps1) 即 `.\check-discount.ps1`，默认业务端口 8081。每次验证保留一笔已撤回申请和锁定、释放流水。演示票 DEMO801 首次初始化时期限 90 天，重复执行不会重置库存和到期日。
+
+请求头使用 `X-Demo-User: trust-demo`，仅限开发演示。以下路径都以 `/api/discount` 开头。
+
+| 请求 | 用途 |
+| --- | --- |
+| GET /banks | 查询本企业已启用的银行和利率 |
+| GET /quote?bank=BANK01&ticket=DEMO801 | 从库存取票面金额、到期日和状态，试算不锁票 |
+| POST /applications | 提交 JSON，requestId 使用 1 至 48 位大写字母、数字、下划线或短横线，quote 传完整试算对象 |
+| GET /applications/{applyNo} | 按企业查询状态和申请时的报价 |
+| POST /applications/{applyNo}/cancel | 撤回待审批申请并释放原锁 |
+
+模拟计息按上海日期到到期日的实际天数计算，利息 = 票面金额 × 年利率基点 × 天数 ÷ 3,600,000。BigDecimal 最后一步四舍五入到分。10 万元按 240 个基点计 90 天，利息 600 元，预计实收 99,400 元。
+
+提交时重新试算，旧报价返回 409。同一企业使用相同请求号和报价可查回原单。LOCKING → PENDING_REVIEW → RELEASING → CANCELLED。库存明确拒绝锁票时进入 FAILED。出现超时先查申请状态，后台每 15 秒重试待处理单。通过 applyNo 查询日志，库存流水请求号为 `DT:{applyNo}`。撤回后重放原申请不会重新占票。
+
+下一步对接审批服务。银行签约、贸易背景上传、额度占用、提交银行和放款查证尚未接入。
+
 ## 1. 技术架构和选型
 
 | 范围 | 决策与进度 |
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 08 银行直连贴现，07G 性能实验暂缓 |
+| 后续接入 | 阶段 08B 直贴审批，07G 性能实验暂缓 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -515,7 +537,7 @@ Invoke-RestMethod "$base/$($order.returnNo)/decision" -Method Post -Headers $rec
 |---|---|---|
 | draft-common | 01 | Inventory、TrustInventory、ReviewLab、TrustReview、ReviewInbox 五个 Dubbo 接口，作为依赖引入 |
 | draft-store | 01 | 票据归属和库存查询、单票及批量占用、释放、流水和批次幂等 |
-| draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；后续承接贴现与服务费 |
+| draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；直贴试算、申请和撤回，后续承接服务费 |
 | draft-gateway | 10 | 入口鉴权、路由、对外 API |
 | draft-spypc | 10 | 企业端 BFF，聚合页面所需数据 |
 | draft-cust | 10 | 企业建档、账号和管理员变更 |
