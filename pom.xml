@@ -22,6 +22,7 @@
     <module>draft-workflow</module>
     <module>draft-command</module>
     <module>draft-doc</module>
+    <module>draft-limit</module>
     <module>draft-thirdparty</module>
     <module>draft-shcpe</module>
     <module>draft-mock</module>

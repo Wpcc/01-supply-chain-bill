@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08C 已接入模拟签约与资料上传，性能实验暂缓。** 当前有 7 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08D 已接入银行授信额度管理，性能实验暂缓。** 当前有 8 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -17,7 +17,7 @@
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
 | 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
 | 07 | 功能已完成，07G 暂缓 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
-| 08 | 进行中（08C） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
+| 08 | 进行中（08D） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
 | 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
 | 11 | 规划中 | 企业端、运营端、票据生命周期与渠道扩展 | draft-spypc、draft-business、draft-store、draft-yiliantong、draft-command | 从页面完成信托与贴现；验证出票、承兑、收票、背书和沂链通模拟渠道的状态流转 |
@@ -43,9 +43,9 @@
 
 | 依赖 | 地址 | 使用者 |
 |---|---|---|
-| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow、draft_command、draft_mock | 四个有状态平台服务和模拟端各自使用独立库 |
+| MySQL | 127.0.0.1:3306 / draft_store、draft_business、draft_workflow、draft_command、draft_doc、draft_thirdparty、draft_limit、draft_mock | 七个有状态平台服务和模拟端各自使用独立库 |
 | Redis | 127.0.0.1:6379 / DB 0 | draft-store 的 Redisson 锁 |
-| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 五个平台服务 |
+| Nacos | 127.0.0.1:8848，客户端 gRPC 9848，控制台 8080 | 八个平台服务 |
 
 1. 使用本机已配置的 MySQL 和 Redis。若 Nacos 未启动，在独立窗口执行 `$env:JAVA_HOME='D:\soft\Java\jdk-17.0.3.1'` 和 `& D:\soft\nacos\bin\startup.cmd -m standalone`。保留鉴权。
 2. 首次检出若没有 .env，复制 .env.example 为 .env 后填写本机凭据。已有进程变量优先；密码只在本机配置。IDEA 直接运行主类时需手工指定环境变量。三端均启用 nacos 和 mysql，库存端还启用 redis。旧开关无需再传。避免在终端保留 INVENTORY_URL 直连覆盖。
@@ -570,7 +570,36 @@ draft-doc 默认使用 DOC_PORT 20885，draft-thirdparty 使用 THIRDPARTY_PORT 
 
 申请须属于当前企业且为 APPROVED。每单一份合同和一份发票，二者内容须不同。文件存入本地 MySQL，每份最多 1 MiB。只做 PDF、PNG、JPEG 的扩展名和文件头校验，未做内容真实性验证、病毒扫描或生产身份认证，仅使用演示文件。
 
-提交时按申请上的银行核验签约，资料服务在同一事务内锁定文件夹并校验双摘要。缺件或版本不匹配返回 409，刷新清单后重新确认。冻结后不能换件。指令服务先逐份查询回执，再将缺少的文件传给模拟银行。模拟银行校验摘要，只保留摘要和回执。超时或失败后 GET 查询状态，使用原摘要再次 POST 续传。按 applyNo 在 logs/draft-business.log 和 logs/draft-command.log 排查。资料上传完成后申请仍为 APPROVED，库存保持锁定，额度、银行贴现申请和放款尚未接入。
+提交时按申请上的银行核验签约，资料服务在同一事务内锁定文件夹并校验双摘要。缺件或版本不匹配返回 409，刷新清单后重新确认。冻结后不能换件。指令服务先逐份查询回执，再将缺少的文件传给模拟银行。模拟银行校验摘要，只保留摘要和回执。超时或失败后 GET 查询状态，使用原摘要再次 POST 续传。按 applyNo 在 logs/draft-business.log 和 logs/draft-command.log 排查。资料上传完成后申请仍为 APPROVED，库存保持锁定，额度预占见 08D。
+
+## 第八步 · 银行授信额度管理（08D）
+
+先完成 08C。执行 [授信建表和开户脚本](database/08d-credit.sql)，给演示企业配置 BANK01 10 万元和 BANK02 5 万元，有效期为首次初始化后 180 天。重复执行不重置余额。运行 `.\demo.ps1 build -Offline`，启动本机 MySQL 和 Nacos，在不同终端运行以下服务。额度服务使用 LIMIT_PORT，默认 20887。
+
+```powershell
+.\demo.ps1 limit
+.\demo.ps1 thirdparty
+.\demo.ps1 command
+.\demo.ps1 business
+```
+
+使用 [08C](check-trade.ps1) 已上传资料的申请号，执行 [联调脚本](check-credit.ps1) 即 `.\check-credit.ps1 -ApplyNo <申请号>`。预期 DEMO802 冻结 80,000 元，剩余 20,000 元。脚本保留预占，供后续提交银行。运行 [跨库核对 SQL](database/08d-audit.sql) 检查账户、流水、占用和票面金额。可在 logs/draft-limit.log 按 applyNo 查询。
+
+接口前缀为 `/api/discount`，企业演示请求头为 `X-Demo-User: trust-demo`。调额使用单独的本机演示身份，仅管理该企业已开户的银行。演示身份可由调用方填写，不能用于生产授权。
+
+| 请求 | 用途 |
+| --- | --- |
+| GET /banks/{bank}/credit | 查询总额、冻结、已用、余额、有效期和版本号 |
+| GET /banks/{bank}/credit/flows?page=1 | 按版本倒序查询，每页 20 条，保留每次变动后的余额快照 |
+| POST /banks/{bank}/credit | 仅 credit-admin-demo 可调额或延期。示例 `{"requestId":"ADJ-01","revision":1,"total":"120000.00","expires":"2027-12-31"}`，revision 使用查询值 |
+| POST /applications/{id}/credit | 按服务端票面金额预占，无需传金额。首次要求已审批、未到期、已签约且两份回执齐全 |
+| GET /applications/{id}/credit | 查询 NONE、FROZEN、USED 或 RELEASED。超时先查询，再按原申请号重试 |
+
+授信按租户、企业、银行隔离。可用余额 = 总额 − 冻结 − 已用。授信到期日当天仍有效，过期后余额仍显示，状态为 EXPIRED 时禁止新增预占。旧版本调额或下调至低于冻结和已用之和均返回 409。额度不足返回 409 和 INSUFFICIENT。
+
+账户行通过 SELECT FOR UPDATE 串行处理，同一事务写余额、占用明细与流水。重复预占返回原状态。CreditLimits.settle 是供后续银行回执处理调用的内部接口。确认放款后冻结转已用，明确失败后释放，结果未知时保持冻结。同一申请和同一回执可重放，冲突回执不能逆转终态。已释放的申请不会自动重新冻结。过期不会自动解除已有占用。
+
+本阶段只处理模拟额度，申请状态仍为 APPROVED。放款、失败释放和并发竞争由独立数据库测试验证，银行提交与实际回执联动留至后续阶段。
 
 ## 1. 技术架构和选型
 
@@ -578,7 +607,7 @@ draft-doc 默认使用 DOC_PORT 20885，draft-thirdparty 使用 THIRDPARTY_PORT 
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 08D 银行额度管理，07G 性能实验暂缓 |
+| 后续接入 | 阶段 08E 模拟银行贴现提交，07G 性能实验暂缓 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -587,7 +616,7 @@ draft-doc 默认使用 DOC_PORT 20885，draft-thirdparty 使用 THIRDPARTY_PORT 
 
 | 模块 | 首次接入 | 职责 |
 |---|---|---|
-| draft-common | 01 | Inventory、TrustInventory、ReviewLab、TrustReview、ReviewInbox 五个 Dubbo 接口，作为依赖引入 |
+| draft-common | 01 | 库存、工作流、指令、资料、银行与授信等 Dubbo 接口，作为依赖引入 |
 | draft-store | 01 | 票据归属和库存查询、单票及批量占用、释放、流水和批次幂等 |
 | draft-business | 01 | HTTP 入口、库存调用、信托申请和撤回、跨库补偿；直贴试算、申请和撤回，后续承接服务费 |
 | draft-gateway | 10 | 入口鉴权、路由、对外 API |
@@ -654,6 +683,7 @@ flowchart LR
 | draft_command（07C 已升级） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_doc | trade_folder、trade_file | 按企业和申请管理附件及版本冻结 |
+| draft_limit | credit_account、credit_hold、credit_flow | 授信账户、逐单占用与余额流水 |
 | draft_thirdparty | bank_agreement、bank_upload | 模拟签约和逐份文件回执 |
 
 先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。后续对接外部机构时，计划在事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。
