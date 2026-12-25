@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"
+ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+ xmlns:activiti="http://activiti.org/bpmn" targetNamespace="urn:draft:workflow">
+ <process id="bankDiscount" name="银行直贴复核" isExecutable="true">
+  <startEvent id="start"/>
+  <sequenceFlow id="submit" sourceRef="start" targetRef="review"/>
+  <userTask id="review" name="复核银行直贴" activiti:assignee="${reviewer}"/>
+  <sequenceFlow id="complete" sourceRef="review" targetRef="decision"/>
+  <exclusiveGateway id="decision"/>
+  <sequenceFlow id="yes" sourceRef="decision" targetRef="approved">
+   <conditionExpression xsi:type="tFormalExpression">${outcome == 'APPROVE'}</conditionExpression>
+  </sequenceFlow>
+  <sequenceFlow id="no" sourceRef="decision" targetRef="rejected">
+   <conditionExpression xsi:type="tFormalExpression">${outcome == 'REJECT'}</conditionExpression>
+  </sequenceFlow>
+  <sequenceFlow id="back" sourceRef="decision" targetRef="returned">
+   <conditionExpression xsi:type="tFormalExpression">${outcome == 'RETURN'}</conditionExpression>
+  </sequenceFlow>
+  <endEvent id="approved" name="通过"/>
+  <endEvent id="rejected" name="拒绝"/>
+  <endEvent id="returned" name="打回"/>
+ </process>
+</definitions>

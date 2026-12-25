@@ -39,7 +39,7 @@ public class InboxController {
         return transfers.advance(owner,app);
     }
 
-    private Owner scope(String user) {
+    static Owner scope(String user) {
         return switch (user) {
             case "reviewer-901-90101" -> new Owner(901,90101);
             case "reviewer-1-101" -> new Owner(1,101);

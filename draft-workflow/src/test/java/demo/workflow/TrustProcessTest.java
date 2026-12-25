@@ -26,6 +26,23 @@ class TrustProcessTest {
     @Autowired ProcessEngine engine;
 
     @Test
+    void discountRoutesAreIsolatedAndReplaySafe() {
+        engine.getRepositoryService().createDeployment()
+                .addClasspathResource("processes/discount.bpmn20.xml").deploy();
+        var service=new DiscountReviewService(engine);
+        Map.of("APPROVE","approved","REJECT","rejected","RETURN","returned").forEach((action,end)->{
+            String key="DISCOUNT:1:101:"+action;
+            var run=engine.getRuntimeService().startProcessInstanceByKey("bankDiscount",key,Map.of("reviewer","r"));
+            var task=engine.getTaskService().createTaskQuery().processInstanceId(run.getId()).singleResult();
+            assertThrows(IllegalStateException.class,()->service.complete("TRUST:1:101:"+action,
+                    run.getId(),task.getId(),"r",action));
+            for(int i=0;i<2;i++) assertEquals(end,service.complete(key,run.getId(),task.getId(),"r",action));
+            assertThrows(IllegalStateException.class,()->service.complete(key,run.getId(),task.getId(),"r",
+                    action.equals("RETURN")?"APPROVE":"RETURN"));
+        });
+    }
+
+    @Test
     void reviewRoutesAndHistory() {
         engine.getRepositoryService().createDeployment()
                 .addClasspathResource("processes/trust.bpmn20.xml").deploy();

@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08A 已接入直贴申请，性能实验暂缓。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08B 已接入直贴审批，性能实验暂缓。** 当前有 5 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -17,7 +17,7 @@
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
 | 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
 | 07 | 功能已完成，07G 暂缓 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
-| 08 | 进行中（08A） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
+| 08 | 进行中（08B） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
 | 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
 | 11 | 规划中 | 企业端、运营端、票据生命周期与渠道扩展 | draft-spypc、draft-business、draft-store、draft-yiliantong、draft-command | 从页面完成信托与贴现；验证出票、承兑、收票、背书和沂链通模拟渠道的状态流转 |
@@ -502,7 +502,7 @@ Invoke-RestMethod "$base/$($order.returnNo)/decision" -Method Post -Headers $rec
 
 本阶段演示企业持有一张可用票据，选择一家准入银行，确认报价并提交待审批申请。两家模拟银行按租户和企业配置在 draft_business.discount_offer，可通过 enabled、annual_bps、max_days、ceiling 设置准入、年利率基点、最长期限和单票上限。单票上限不代表授信余额。申请快照保存在 discount_apply。
 
-在已完成 07H 的本机环境执行 [08A 初始化脚本](database/08a-discount.sql)，使用 JDK 17 在项目目录运行 ` .\demo.ps1 build -Offline `。启动 MySQL、Redis 和 Nacos 后，分别运行 `.\demo.ps1 store` 和 `.\demo.ps1 business`。用 PowerShell 7 执行 [直贴联调脚本](check-discount.ps1) 即 `.\check-discount.ps1`，默认业务端口 8081。每次验证保留一笔已撤回申请和锁定、释放流水。演示票 DEMO801 首次初始化时期限 90 天，重复执行不会重置库存和到期日。
+在已完成 07H 的本机环境执行 [08A 初始化脚本](database/08a-discount.sql) 和下节 08B 升级脚本，使用 JDK 17 在项目目录运行 ` .\demo.ps1 build -Offline `。启动 MySQL、Redis 和 Nacos 后，分别运行 `.\demo.ps1 store`、`.\demo.ps1 workflow` 和 `.\demo.ps1 business`。用 PowerShell 7 执行 [直贴联调脚本](check-discount.ps1) 即 `.\check-discount.ps1`，默认业务端口 8081。每次验证保留一笔已撤回申请和锁定、释放流水。演示票 DEMO801 首次初始化时期限 90 天，重复执行不会重置库存和到期日。
 
 请求头使用 `X-Demo-User: trust-demo`，仅限开发演示。以下路径都以 `/api/discount` 开头。
 
@@ -516,9 +516,32 @@ Invoke-RestMethod "$base/$($order.returnNo)/decision" -Method Post -Headers $rec
 
 模拟计息按上海日期到到期日的实际天数计算，利息 = 票面金额 × 年利率基点 × 天数 ÷ 3,600,000。BigDecimal 最后一步四舍五入到分。10 万元按 240 个基点计 90 天，利息 600 元，预计实收 99,400 元。
 
-提交时重新试算，旧报价返回 409。同一企业使用相同请求号和报价可查回原单。LOCKING → PENDING_REVIEW → RELEASING → CANCELLED。库存明确拒绝锁票时进入 FAILED。出现超时先查申请状态，后台每 15 秒重试待处理单。通过 applyNo 查询日志，库存流水请求号为 `DT:{applyNo}`。撤回后重放原申请不会重新占票。
+提交时重新试算，旧报价返回 409。同一企业使用相同请求号和报价可查回原单。LOCKING → STARTING → PENDING_REVIEW → WITHDRAWING → RELEASING → CANCELLED。库存明确拒绝锁票时进入 FAILED。出现超时先查申请状态，后台每 15 秒重试待处理单。通过 applyNo 查询日志，库存流水请求号为 `DT:{applyNo}`。撤回后重放原申请不会重新占票。
 
-下一步对接审批服务。银行签约、贸易背景上传、额度占用、提交银行和放款查证尚未接入。
+审批接入见 08B。银行签约、贸易背景上传、额度占用、提交银行和放款查证尚未接入。
+
+## 第八步 · 贴现审批（08B）
+
+先完成 08A。停止业务服务，在本机 MySQL 依次执行 [审批字段升级](database/08b-review.sql) 和 [审批演示票](database/08b-fixture.sql)。升级会把旧版未关联流程的待审单转入 STARTING，由补偿任务启动审批。执行 `.\demo.ps1 build -Offline`，启动本机 MySQL、Redis、Nacos，分别运行 `.\demo.ps1 store`、`.\demo.ps1 workflow`、`.\demo.ps1 business`。执行 [审批联调脚本](check-discount-review.ps1) 即 `.\check-discount-review.ps1`。脚本会撤回、退回、拒绝 DEMO801 上的不同申请，并让 DEMO802 通过审批、继续锁票供下一阶段使用。
+
+申请人使用 trust-demo，复核人使用 reviewer-901-90101，均为 X-Demo-User 演示身份。申请人通过原申请详情查看状态、任务号、复核人、决定、意见和决定提交时间。审批人按所属企业和任务分配查询。
+
+| 接口 | 用途 |
+| --- | --- |
+| GET /api/discount/tasks?page=1 | 待办，每页 20 条 |
+| GET /api/discount/tasks?completed=true&page=1 | 已办，仅展示已完成的审批，不含撤回 |
+| POST /api/discount/tasks/{taskId}/decision | 发送 `{"action":"APPROVE","opinion":"核对无误"}`，意见必填，最多 500 字符 |
+
+[贴现流程](draft-workflow/src/main/resources/processes/discount.bpmn20.xml) 使用 bankDiscount 定义和 DISCOUNT 业务键，复用信托的 Activiti 执行逻辑。锁票后进入 STARTING，拿到任务号才进入 PENDING_REVIEW。业务库通过条件更新让审批与撤回互斥。相同决定和意见重放返回原单，冲突返回 409。
+
+| 操作 | 处理顺序 | 库存 |
+| --- | --- | --- |
+| APPROVE | DECIDING → APPROVED | 保持锁定，尚未提交银行 |
+| REJECT | DECIDING → RELEASING → REJECTED | 释放 |
+| RETURN | DECIDING → RELEASING → RETURNED | 释放，修正后重新试算，用新请求号提交 |
+| 申请人撤回 | WITHDRAWING → RELEASING → CANCELLED | 先关闭流程，再释放 |
+
+若状态停留在处理中，按 applyNo 关联业务、工作流和库存日志。后台每 15 秒扫描中间状态，按原业务键恢复，已结束的流程会校验历史结果。执行 [跨库核对](database/08b-audit.sql) 可查看流程终点、当前申请对应的锁和流水。
 
 ## 1. 技术架构和选型
 
@@ -526,7 +549,7 @@ Invoke-RestMethod "$base/$($order.returnNo)/decision" -Method Post -Headers $rec
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 08B 直贴审批，07G 性能实验暂缓 |
+| 后续接入 | 阶段 08C 银行签约与贸易背景，07G 性能实验暂缓 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界

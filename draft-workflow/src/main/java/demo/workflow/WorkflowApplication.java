@@ -26,6 +26,8 @@ public class WorkflowApplication {
                 .setDatabaseSchemaUpdate("false").setAsyncExecutorActivate(false).buildProcessEngine();
         engine.getRepositoryService().createDeployment().name("trust-review-lab")
                 .enableDuplicateFiltering().addClasspathResource("processes/trust.bpmn20.xml").deploy();
+        engine.getRepositoryService().createDeployment().name("bank-discount-review")
+                .enableDuplicateFiltering().addClasspathResource("processes/discount.bpmn20.xml").deploy();
         return engine;
     }
 }
