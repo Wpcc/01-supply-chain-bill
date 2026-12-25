@@ -32,12 +32,13 @@ public class FundingService implements FundingReceipts {
 
     public Map<String,String> status(long t,long e,String id) {
         return db.query("""
-            SELECT i.state,i.acceptance,f.* FROM discount_instruction i
+            SELECT i.state,i.acceptance,i.bank,f.* FROM discount_instruction i
             LEFT JOIN discount_funding f ON f.instruction=i.instruction
             WHERE i.tenant=? AND i.enterprise=? AND i.application=?
             """,(r,n)->{
                 Map<String,String> m=new HashMap<>();
                 m.put("applyNo",id);
+                m.put("bank",r.getString("bank"));
                 if(!"ACCEPTED".equals(r.getString("state"))) {
                     m.put("status","NOT_ACCEPTED");
                     return m;

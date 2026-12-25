@@ -77,6 +77,15 @@ public class CreditService implements CreditLimits {
             """,Integer.class,t,e,bank,id,money(amount),LocalDate.now(ZoneId.of("Asia/Shanghai")))==1;
     }
 
+    public boolean settled(long t,long e,String bank,String id,String receipt,String amount,String state) {
+        if(!Set.of("USED","RELEASED").contains(state)) return false;
+        return db.queryForObject("""
+            SELECT COUNT(*) FROM credit_hold h JOIN credit_flow f USING(tenant,enterprise,bank)
+            WHERE h.tenant=? AND h.enterprise=? AND h.bank=? AND h.application=? AND h.bank_ref=?
+            AND h.amount=? AND h.state=? AND f.reference_no=h.application AND f.event_type=h.state AND f.amount=h.amount
+            """,Integer.class,t,e,bank,id,receipt,money(amount),state)==1;
+    }
+
     public String status(long t,long e,String bank,String id) {
         var h=hold(new Key(t,e,bank),id);
         return h==null || !bank.equals(h.bank)?"NONE":h.state;
