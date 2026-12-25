@@ -4,7 +4,7 @@
 
 ## 项目阶段总览
 
-**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08D 已接入银行授信额度管理，性能实验暂缓。** 当前有 8 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
+**当前版本 0.4.0 · 已完成阶段 01–06 · 阶段 08E 已接入模拟银行贴现提交，性能实验暂缓。** 当前有 8 个平台服务、1 个共享模块和 1 个本机模拟票交所。信托转入已接入审批通过、拒绝、退回和撤回。审批通过自动生成逐票指令并保持锁票。已支持逐票下发到本机模拟票交所，已接入异步终态回执，已支持按回执逐票出库或解锁，并汇总主单。受托方可按原成功票发起转出，原企业签收或拒绝。新环境启动业务端前需按顺序执行至 [07H 转出表](database/07h-returns.sql)。
 
 下表是开发顺序。前五个阶段对应下方的操作教程，后面的九节说明架构决策与验证方法。阶段完成以本行验收范围为限。
 
@@ -17,7 +17,7 @@
 | 05 | 已完成 | 信托转入主单、明细、批量锁票、撤回及补偿 | draft-business、draft-store、draft-common | 两票合计 200,000.50 元，整批失败无残留占用，重放不重复锁票，服务恢复后可续办 |
 | 06 | 已完成 | Activiti 审批、待办、已办和审批轨迹 | draft-workflow、draft-business、draft-store | 一张申请只创建一个流程；通过后待发指令，驳回或打回释放库存；重复审批不重复释放 |
 | 07 | 功能已完成，07G 暂缓 | 信托转入逐票回执、主单汇总、转出应答 | draft-command、draft-shcpe、draft-business、draft-store | 模拟两票一成一退，成功票出库、退回票解锁，重放不重复记账；转出可签收或拒绝 |
-| 08 | 进行中（08D） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
+| 08 | 进行中（08E） | 银行直连贴现、贸易背景、额度与定时任务 | draft-thirdparty、draft-limit、draft-doc、draft-tools、draft-batch、draft-command、draft-business | 跑通模拟准入、签约、上传、提交和查询；超时先查证，失败可续接，取消或额度失效可清退 |
 | 09 | 规划中 | 融资服务费 | draft-business、draft-batch | 按渠道、票种和付费主体匹配规则，验证立即生效、定时切换、历史追溯和防重复计费 |
 | 10 | 规划中 | 企业身份、租户权限与统一入口 | draft-gateway、draft-sys、draft-cust、draft-spypc | 从登录身份获取企业范围，替换演示请求头；经办与复核分权，跨租户访问被拒绝并留痕 |
 | 11 | 规划中 | 企业端、运营端、票据生命周期与渠道扩展 | draft-spypc、draft-business、draft-store、draft-yiliantong、draft-command | 从页面完成信托与贴现；验证出票、承兑、收票、背书和沂链通模拟渠道的状态流转 |
@@ -599,7 +599,40 @@ draft-doc 默认使用 DOC_PORT 20885，draft-thirdparty 使用 THIRDPARTY_PORT 
 
 账户行通过 SELECT FOR UPDATE 串行处理，同一事务写余额、占用明细与流水。重复预占返回原状态。CreditLimits.settle 是供后续银行回执处理调用的内部接口。确认放款后冻结转已用，明确失败后释放，结果未知时保持冻结。同一申请和同一回执可重放，冲突回执不能逆转终态。已释放的申请不会自动重新冻结。过期不会自动解除已有占用。
 
-本阶段只处理模拟额度，申请状态仍为 APPROVED。放款、失败释放和并发竞争由独立数据库测试验证，银行提交与实际回执联动留至后续阶段。
+本阶段只处理模拟额度，申请状态仍为 APPROVED。放款、失败释放和并发竞争由独立数据库测试验证，银行提交见 08E，放款回执留至后续阶段。
+
+## 第八步 · 模拟银行贴现提交与受理查证（08E）
+
+完成 08D 后执行 [指令和模拟银行建表脚本](database/08e-bank.sql)，再运行 `.\demo.ps1 build -Offline`。启动本机 MySQL、Redis、Nacos，分别在五个终端启动以下服务。升级了库存、授信接口，需重启旧实例。
+
+```powershell
+.\demo.ps1 store
+.\demo.ps1 limit
+.\demo.ps1 thirdparty
+.\demo.ps1 command
+.\demo.ps1 business
+```
+
+使用 08D 的 DEMO802 申请号运行 [联调脚本](check-bank-submit.ps1) 即 `.\check-bank-submit.ps1 -ApplyNo <申请号>`，再执行 [受理核对 SQL](database/08e-audit.sql)。如需演练银行已写入、响应丢失的情况，在首次受理前仅在 thirdparty 终端设置 `$env:DEMO_BANK_LOST_REPLY='<申请号>'`，启动该服务，联调脚本加 `-ExpectLostReply`。此开关只影响指定申请首次新增的响应。已受理申请重跑不会重复发送。
+
+接口使用本机演示身份 `X-Demo-User: trust-demo`。
+
+| 请求 | 行为 |
+| --- | --- |
+| POST /api/discount/applications/{id}/bank | 无需请求体。按原申请取票号、金额、年利率、起息和到期日、利息与实收，附签约号及两份银行资料回执 |
+| GET /api/discount/applications/{id}/bank | 只读本地指令状态，返回申请号、指令号、发送次数 attempts、当次查证次数 checks，受理后附 acceptance |
+
+首次提交前检查审批、未到期、锁票归属、有效授信和冻结金额、银行准入、签约及资料回执。按原审批报价计算，不随提交日期重新定价。指令服务按租户、企业、申请唯一建单。模拟银行重算利息并核对资料，按同一申请只生成一个受理号。指令服务校验银行、指令号、报文摘要与受理号格式。
+
+| 状态 | 下一步 |
+| --- | --- |
+| NOT_SUBMITTED | 尚未建指令，检查 08A 至 08D 的前置条件 |
+| READY | 尚未发送或银行明确查无记录，可重新 POST，沿用原指令号 |
+| UNKNOWN | 发送前先落库，未确认时 POST 返回 202。后台每 5 秒扫描，每次查证至少间隔 15 秒，最多自动查 6 次。未确认时保留占用，之后可再次 POST 触发查证 |
+| CONFLICT | 受理信息不匹配，停止自动处理，按 applyNo 和 instruction 核对 logs/draft-command.log 及银行记录 |
+| ACCEPTED | 银行已受理。重复 POST 返回原受理号，审批状态仍为 APPROVED，票据锁和额度冻结保持到后续回执处理 |
+
+收到 503 时先 GET 查状态。后台只查证，只有明确查无记录后才允许再次发送。当前为本机 Dubbo 模拟银行，未连接真实银行，未发生放款。
 
 ## 1. 技术架构和选型
 
@@ -607,7 +640,7 @@ draft-doc 默认使用 DOC_PORT 20885，draft-thirdparty 使用 THIRDPARTY_PORT 
 |---|---|
 | 当前可执行工程 | JDK 17、Spring Boot 3.5.16、Dubbo 3.3.5、Maven 多模块，使用 Nacos 注册与配置、MySQL、MyBatis、JdbcTemplate、Redis 和 Redisson |
 | 原系统线索 | Spring Boot + Dubbo，Nacos 负责服务注册和配置，工作流使用 Activiti，公共依赖提到 Seata |
-| 后续接入 | 阶段 08E 模拟银行贴现提交，07G 性能实验暂缓 |
+| 后续接入 | 阶段 08F 银行异步回执与放款，07G 性能实验暂缓 |
 | 候选组件 | 消息队列、XXL-JOB、Vue 3、Docker Compose。当前补偿使用 Spring 定时任务，尚未引入独立调度平台 |
 
 ## 2. 微服务边界
@@ -680,11 +713,12 @@ flowchart LR
 | draft_store（已建） | bill_inventory、inventory_lock、inventory_flow、inventory_terms、trust_batch、trust_posting、trust_return_posting | 租户和企业内票号唯一，逐票流水去重，按申请号保存批次结果 |
 | draft_business（已建） | trust_apply、trust_detail、trust_review_link、trust_decision、trust_settlement、trust_return_order | 租户和企业内请求号唯一，申请号为主键，单内逐票唯一 |
 | draft_mock（07D 已升级） | exchange_acceptance、receipt_outbox、return_response | 指令号主键，受理号唯一，金额单位为分 |
+| draft_command（08E） | discount_instruction | 贴现指令、查证次数与受理号 |
 | draft_command（07C 已升级） | command_batch、command_record、command_result | 同租户企业内每单每票唯一，每条指令至多一条终态回执，回执号唯一 |
 | draft_workflow（06B 已验证） | ACT_RE_*、ACT_RU_*、ACT_HI_* 等 25 张引擎表 | 业务库保存任务关联和审批意见，引擎保存流程历史 |
 | draft_doc | trade_folder、trade_file | 按企业和申请管理附件及版本冻结 |
 | draft_limit | credit_account、credit_hold、credit_flow | 授信账户、逐单占用与余额流水 |
-| draft_thirdparty | bank_agreement、bank_upload | 模拟签约和逐份文件回执 |
+| draft_thirdparty | bank_agreement、bank_upload、discount_intake | 模拟签约、逐份文件回执和贴现受理 |
 
 先在单实例中按服务分库，跨库通过接口或事件交互。金额用 BigDecimal 和 DECIMAL，查询按租户和企业授权。后续对接外部机构时，计划在事务内保存状态与待发送事件，事务外调用外部机构，超时先查证再补偿。
 

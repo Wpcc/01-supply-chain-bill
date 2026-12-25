@@ -17,6 +17,16 @@ public class DiscountInventoryService implements DiscountInventory {
         this.locks=locks;
     }
 
+    public boolean held(long t,long e,String application,String ticket,String amount,String maturity) {
+        return db.queryForObject("""
+            SELECT COUNT(*) FROM bill_inventory i JOIN inventory_terms m ON m.inventory_id=i.id
+            JOIN inventory_lock l USING(tenant_id,enterprise_id,ticket_no)
+            WHERE i.tenant_id=? AND i.enterprise_id=? AND i.ticket_no=? AND i.status='LOCKED'
+              AND i.face_amount=? AND m.maturity=? AND m.pledged=0
+              AND l.request_id=? AND l.purpose='DISCOUNT' AND l.state='LOCKED'
+            """,Integer.class,t,e,ticket,new BigDecimal(amount),LocalDate.parse(maturity),"DT:"+application)==1;
+    }
+
     public Map<String,String> inspect(long tenant,long enterprise,String ticket) {
         return snapshot(tenant,enterprise,ticket,false);
     }

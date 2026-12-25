@@ -69,6 +69,14 @@ public class CreditService implements CreditLimits {
             },t,e,bank,(page-1)*20);
     }
 
+    public boolean held(long t,long e,String bank,String id,String amount) {
+        return db.queryForObject("""
+            SELECT COUNT(*) FROM credit_hold h JOIN credit_account a USING(tenant,enterprise,bank)
+            WHERE tenant=? AND enterprise=? AND bank=? AND application=? AND state='FROZEN'
+              AND amount=? AND expires>=?
+            """,Integer.class,t,e,bank,id,money(amount),LocalDate.now(ZoneId.of("Asia/Shanghai")))==1;
+    }
+
     public String status(long t,long e,String bank,String id) {
         var h=hold(new Key(t,e,bank),id);
         return h==null || !bank.equals(h.bank)?"NONE":h.state;
