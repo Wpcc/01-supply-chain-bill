@@ -21,6 +21,15 @@ public class BankSubmissionController {
     private CreditLimits limits;
     @DubboReference(check=false,retries=0,timeout=15000)
     private DiscountSubmission instructions;
+    @DubboReference(check=false,retries=0,timeout=5000)
+    private FundingReceipts receipts;
+
+    @GetMapping("/funding")
+    Map<String,String> funding(@RequestHeader("X-Demo-User") String user,@PathVariable UUID id) {
+        var order=orders.detail(user,id);
+        var o=Owner.of(user);
+        return receipts.status(o.tenant(),o.enterprise(),order.applyNo());
+    }
 
     BankSubmissionController(DiscountController orders,TradeController trade) {
         this.orders=orders;
